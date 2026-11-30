@@ -17,6 +17,8 @@ namespace CameraPipeline.QA
         public int UiDelayMs, CrossPoDelayMs, PlcReadDelayMs, PlcSendDelayMs;
         public int LogDelayMs = 0;
         public bool SendSuccess = true, ReadSuccess = true, CrossPoAllowed = true, CrossPoError, TimeoutChecking;
+        public bool SendThrows, AckReadSuccess = true, ShortRead, AckShortRead, NullRead;
+        public int InitialPlcId = 1, AckPlcId = 1;
         public int PlcStatus = 0;
         public int AckTimeoutMs = 50;
         public bool DuplicateReject = true, DuoMode;
@@ -44,6 +46,8 @@ namespace CameraPipeline.QA
             Measurement.ProcessStarted();
         }
         public static void Result(string status) { Measurement.Result(status); }
+        public static void SendStarted(string address, string value) { Measurement.BeforePlc(address, value); }
+        public static bool SendReturned(bool success) { Measurement.SendReturned(success); return success; }
         public static void RecordEnqueued(MASAN_SERIALIZATION.ProductionCodeData_Record record)
         {
             var sample = Measurement.Current.Value;
@@ -69,23 +73,40 @@ namespace CameraPipeline.QA
         public static void Clear<T>(this ConcurrentQueue<T> queue)
         { T discarded; while (queue.TryDequeue(out discarded)) { } }
     }
-    public sealed class OperateResult<T>
+    public class OperateResult
     {
         public bool IsSuccess;
-        public T Content;
         public int ErrorCode;
+        public string Message = "QA injected transport result";
     }
+    public sealed class OperateResult<T> : OperateResult { public T Content; }
     public sealed class FakeOmron
     {
-        public readonly FakePlc plc = new FakePlc();
+        public readonly FakePlc plc;
+        public FakeOmron(string prefix) { plc = new FakePlc(prefix); }
     }
     public sealed class FakePlc
     {
+        private readonly string prefix;
+        public FakePlc(string prefix) { this.prefix = prefix; }
+        public OperateResult Write(string address, int value)
+        {
+            var sample = QaHooks.Measurement.Current.Value;
+            if (sample == null || sample.PlcAddress != prefix + address || sample.PlcValue != value.ToString(CultureInfo.InvariantCulture))
+                throw new InvalidOperationException("Production send used unexpected PLC instance/address/value");
+            QaHooks.Delay(QaHooks.Options.PlcSendDelayMs);
+            if (QaHooks.Options.SendThrows) throw new InvalidOperationException("QA injected PLC transport exception");
+            return new OperateResult { IsSuccess = QaHooks.Options.SendSuccess, ErrorCode = -101 };
+        }
         public OperateResult<int[]> ReadInt32(string address, int count)
         {
             if (address != "PLC_CurrentID_DM_C2" || count != 2) throw new InvalidOperationException("Unexpected PLC read boundary");
             QaHooks.Delay(QaHooks.Options.PlcReadDelayMs);
-            return new OperateResult<int[]> { IsSuccess = QaHooks.Options.ReadSuccess, Content = new[] { 1, QaHooks.Options.PlcStatus }, ErrorCode = -100 };
+            var options = QaHooks.Options;
+            bool ack = Interlocked.Increment(ref QaHooks.Measurement.Current.Value.ReadCount) > 1;
+            return options.NullRead ? null : new OperateResult<int[]> {
+                IsSuccess = ack ? options.AckReadSuccess : options.ReadSuccess,
+                Content = (ack ? options.AckShortRead : options.ShortRead) ? new int[0] : new[] { ack ? options.AckPlcId : options.InitialPlcId, options.PlcStatus }, ErrorCode = -100 };
         }
     }
     public sealed class FakeConsole
@@ -194,7 +215,8 @@ namespace MASAN_SERIALIZATION.Views.Dashboards
     {
         private readonly BackgroundWorker subpr = new BackgroundWorker();
         private readonly FakeConsole ipConsole = new FakeConsole();
-        private readonly FakeOmron OMRON_PLC = new FakeOmron();
+        private readonly FakeOmron OMRON_PLC = new FakeOmron("");
+        private readonly FakeOmron OMRON_PLC_02 = new FakeOmron("PLC2/");
         private static readonly FakePageLog DashboardPageLog = new FakePageLog();
         private readonly object fakeUiLock = new object();
 
@@ -234,9 +256,5 @@ namespace MASAN_SERIALIZATION.Views.Dashboards
             lock (fakeUiLock) { QaHooks.Delay(QaHooks.Options.UiDelayMs); action(); }
         }
         private string ExceptionToJson(Exception error) { return error.GetType().Name + ": " + error.Message; }
-        public bool Send_To_PLC(string address, string value)
-        { QaHooks.Measurement.BeforePlc(address, value); QaHooks.Delay(QaHooks.Options.PlcSendDelayMs); return QaHooks.Options.SendSuccess; }
-        public bool Send_To_PLC_2(string address, string value)
-        { QaHooks.Measurement.BeforePlc("PLC2/" + address, value); QaHooks.Delay(QaHooks.Options.PlcSendDelayMs); return QaHooks.Options.SendSuccess; }
     }
 }

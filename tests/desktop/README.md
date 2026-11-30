@@ -19,7 +19,7 @@ Neither fixture accesses a production database, real PLC, camera, serial port, A
 
 ## ROUND2 final regression coverage
 
-The latest full executable has **22 unique C# groups**, including 14 ROUND2 groups (not an addition to historical reruns), plus **4 Python SQL tests**. Build and run only while holding the coordinator's global slot. The final owner report and SHA256 manifests live outside the repository in the existing coordination folder.
+Checkpoint NT-NEW hiện đăng ký 30 nhóm C#: 28 nhóm trước delta FINT-01 và hai nhóm mới về rollback/checked persistence, cùng 4 test SQL Python riêng. CEO báo 28/28 đạt trước delta FINT-01; hai nhóm mới chưa chạy tại source freeze cuối. Chỉ build/run khi CEO cấp build/test slot toàn repo.
 
 ROUND2 links or extracts unchanged production decisions for recipe CS isolation; temp-directory PO paths/AWS DB routing/JSON history/status case/atomic import; nullable audit fields/shift/concurrent queues; CSV quote/CR/LF roundtrip and rollback in both printer imports; random-key capacity; hourly chart grouping; final PDF type/hash and forced-failure stream cleanup; managed COM event ownership/prefix checks; scanner init/selection/cleanup; PLC statistics address-to-index mapping; chart token/legacy JSON injection, app-relative paths and temp-file cleanup.
 
@@ -28,3 +28,21 @@ Native COM lifetime uses the real COMPortEmulator class with an internal fake co
 Simulator tests execute exact CameraInstance/CameraSimulatorCore class extraction with ephemeral loopback listeners, temp CSVs and fake blocked writers. They prove quoted/header first-column handling, old-listener cleanup isolation, queued-send generation checks, client-list concurrency and sends off the calling thread. They do not construct the form, start a real camera, read production data or certify UI rendering. Header handling is explicit in the UI; it no longer guesses whether an alphanumeric first code is a header.
 
 The linked/extracted boundaries are deliberate: no PLC writes, real serial/registry/PnP operations, printer ACK semantics, vendor scanner implementation, WebView2 rendering or production network/database/cloud access are certified. The separate QA owner performs the main 200000-code ingress benchmark.
+
+## Bổ sung rà soát NT-NEW ngày 30/11/2026
+
+Đã soạn thêm sáu nhóm C#; chưa chạy tại thời điểm source freeze phòng hạ tầng. Nhóm lookup PO link nguyên `DatabaseHelper.cs`, dùng JSON tạm có PO, mảng log `logs_*.json`, null và metadata. Ba nhóm cấu hình/recipe trích nguyên thân hàm `PSettings`/`PLCSetting` và enum trạng thái production. Hai nhóm audit dùng trực tiếp `LogHelper<TAction>` với hai enum riêng, đọc DB trước `Dispose`, ghi tiếp sau `FlushAll`, gọi Dispose lặp, kiểm hàng rào khi queue rỗng nhưng write SQLite còn bị khóa, và kiểm đường fallback khi INSERT lỗi. Extractor ghi SHA256 input vào header fixture lúc build.
+
+Các nhóm mới kiểm quyền `sa` ở handler và khi đổi user; từ chối Save/Reset khi state chưa hoàn tất hoặc còn pending work, bao gồm `Ready` có `totalCount=20`/`carton_Packing_Count=20` khi thử pack 12/48 và Duo mode; loại trừ đổi PO đồng thời; tách lịch sử/tên recipe camera sau khỏi camera trước; reload `{Lane1,Lane2}` và schema phẳng cũ; phục hồi đúng lực reject khi xóa recipe trước. UI, `AppConfigs.Save/SetDefault` và `Globals` trong fixture là boundary giả; file recipe và SQLite log nằm trong thư mục tạm. Không khởi chạy app, đọc cấu hình thật, hay giao tiếp PLC/cloud.
+
+`SpT.Logs.LogFlushRegistry.FlushAll()` chụp logger đã đăng ký rồi chèn barrier FIFO ở từng logger. Khi trả về thành công, những entry đã enqueue trước barrier đã được ghi SQLite hoặc file fallback. Flush không đóng logger; entry nhận sau barrier cần một lần flush sau. Worker fault hoặc cả SQLite/fallback đều lỗi được báo exception thay vì chờ barrier vô hạn. Không móc `ProcessExit` ngầm.
+
+Lệnh chạy vẫn là bộ lệnh ở đầu tài liệu; chỉ CEO đang giữ build/test slot được thực thi. Không dùng số nhóm dự kiến làm kết quả đã đạt.
+
+## Delta FINT-01 — lỗi lưu cấu hình
+
+`PSettings` chụp các property cấu hình trước mutation, khôi phục chúng nếu setter/SaveChecked/SetDefault ném lỗi; Reset vẫn chỉ đổi defaults trong RAM như contract trước đó. Nếu khôi phục property cũng lỗi, handler nhận AggregateException thay vì báo thành công.
+
+`AppConfigs.SaveChecked()` yêu cầu SunnyUI serialize vào tên tạm GUID cùng thư mục, kiểm tra file tồn tại/không rỗng, rồi dùng `File.Replace` cho file chính đã tồn tại hoặc `File.Move` cho lần tạo đầu. Metadata IL của SunnyUI 3.8.6 cho thấy Save(path) có thể nuốt lỗi I/O và xóa/move đích được truyền vào; API mới chỉ truyền đích tạm cho thư viện, nên file cấu hình chính chỉ được thay ở bước checked publication. Đây không phải sửa DLL toàn cục.
+
+Hai nhóm mới chạy nguyên helper transaction và checked file publication trích từ source: Save ném lỗi sau mutation; setter thứ hai lỗi sau khi property trước đã đổi; Reset đổi defaults dở rồi lỗi; serializer không tạo file (mô phỏng lỗi bị SunnyUI nuốt); serializer ghi tạm dở rồi lỗi; destination bị khóa; replace/move thành công; handler rollback RAM khi checked persistence lỗi. File operations là thật trên tempdir Windows; boundary serializer là fake để không mở MessageBox hoặc đọc/ghi cấu hình thật. Chưa thực thi thư viện SunnyUI Save trên app thực, không chứng nhận power loss/fsync. Thư viện có thể để lại tên tạm nội bộ của nó sau I/O lỗi; file chính không được truyền cho base Save.

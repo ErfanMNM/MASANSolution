@@ -90,12 +90,20 @@ def main():
             if "_produtionCodeData" not in masked(instrumented):
                 raise ValueError("Record observation variable drift")
             instrumented = instrumented[:end] + "\nCameraPipeline.QA.QaHooks.RecordEnqueued(_produtionCodeData);\n" + instrumented[end:]
+        if label in ("Send_To_PLC", "Send_To_PLC_2"):
+            # Quan sát entry và giá trị trả về thật; giữ nguyên nhánh production.
+            route = '"PLC2/" + DM' if label == "Send_To_PLC_2" else 'DM'
+            opening = masked(instrumented).find("{")
+            instrumented = instrumented[:opening + 1] + "\nCameraPipeline.QA.QaHooks.SendStarted(" + route + ", _data);\n" + instrumented[opening + 1:]
+            instrumented, count = re.subn(r'\breturn\s+(true|false)\s*;', r'return CameraPipeline.QA.QaHooks.SendReturned(\1);', instrumented)
+            if count != 3:
+                raise ValueError("PLC send return observation drift: " + label)
         originals[label] = {"source": original, "originalSha256": sha(original), "instrumentedSha256": sha(instrumented)}
         return instrumented
 
     methods = ["CameraMain_ClientCallBack", "CameraSub_ClientCallBack", "CameraMain_Process", "CameraSub_Process",
                "MeasureCameraSubPrePlcLatency", "SendCameraSubToPLC", "Send_Result_Content_CMain", "Send_Result_Content_CSub",
-               "Enqueue_Product_To_Record", "Enqueue_Product_To_SQLite", "subpr_DoWork"]
+               "Enqueue_Product_To_Record", "Enqueue_Product_To_SQLite", "subpr_DoWork", "Send_To_PLC", "Send_To_PLC_2"]
     probes = {
         "CameraMain_Process": "CameraPipeline.QA.QaHooks.ProcessMain();",
         "CameraSub_Process": "CameraPipeline.QA.QaHooks.ProcessSub(request);",
@@ -142,7 +150,7 @@ def main():
     (out / "Production.Extracted.cs").write_text(generated, encoding="utf-8")
     (out / "extraction.json").write_text(json.dumps({"ref": args.ref, "inputSha256": inputs, "generatedSha256": sha(generated), "members": originals,
         "capabilities": {"poTransitionGuard": has_po_fence, "cartonActivationRequest": "CartonActivationRequest" in originals},
-        "instrumentation": "Timing probes in Main/Sub process and result methods; record observer after actual enqueue. Main process probe inside production serialization lock if present. Sub request constructor binds request object identity (scan IDs can reset between POs) for real BackgroundWorker correlation. Globals_Database including ownership/snapshot/HasPendingWork/EnqueueCartonActivation helpers is extracted whole. Fake Task forwards real Task.Run/ContinueWith and observes workers. No decision body rewritten."}, ensure_ascii=False, indent=2), encoding="utf-8")
+        "instrumentation": "Timing probes in Main/Sub process/results and actual Send_To_PLC/Send_To_PLC_2 entry; bool return sites pass unchanged value through return observer. Real send methods compile against fake driver Write/ReadInt32. Record observer after actual enqueue. Sub constructor binds request identity; Globals_Database extracted whole. Fake Task forwards real Task.Run/ContinueWith. No decision branch replaced; send-return is not ACK/hardware completion."}, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps({"generated": str(out / "Production.Extracted.cs"), "ref": args.ref, "memberCount": len(originals), "generatedSha256": sha(generated)}))
 
 

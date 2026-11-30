@@ -1,0 +1,7 @@
+# Kết quả kiểm tra và trạng thái server cục bộ
+qa-*-results.json
+qa-*.png
+server-process.json
+*.log
+*.pid
+__pycache__/

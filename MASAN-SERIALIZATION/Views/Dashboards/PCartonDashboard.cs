@@ -140,7 +140,7 @@ namespace MASAN_SERIALIZATION.Views.Dashboards
                     }
                     break;
                 case e_Serial.Recive:
-
+                    if (string.IsNullOrWhiteSpace(s)) break;
                     this.InvokeIfRequired(() =>
                     {
                         opLane02.Items.Insert(0, s.Trim());
@@ -174,6 +174,7 @@ namespace MASAN_SERIALIZATION.Views.Dashboards
                     }
                     break;
                 case e_Serial.Recive:
+                    if (string.IsNullOrWhiteSpace(s)) break;
                     this.InvokeIfRequired(() =>
                     {
                         opLane01.Items.Insert(0, s.Trim());
@@ -232,6 +233,7 @@ namespace MASAN_SERIALIZATION.Views.Dashboards
 
         private void HandScan02_Process(string s)
         {
+            if (string.IsNullOrWhiteSpace(s) || s.Trim() == "0") return;
             string capturedOrderNo;
             lock (Globals.PoTransitionLock)
             {
@@ -254,6 +256,7 @@ namespace MASAN_SERIALIZATION.Views.Dashboards
 
         private void HandScan01_Process(string s)
         {
+            if (string.IsNullOrWhiteSpace(s) || s.Trim() == "0") return;
             string capturedOrderNo;
             lock (Globals.PoTransitionLock)
             {
@@ -283,6 +286,8 @@ namespace MASAN_SERIALIZATION.Views.Dashboards
             lock (Globals.PoTransitionLock)
             {
                 duplicate = false;
+                if (string.IsNullOrWhiteSpace(code) || code.Trim() == "0") return false;
+                code = code.Trim();
                 if (Globals.Production_State == e_Production_State.Saving ||
                     Globals.Production_State == e_Production_State.Editing ||
                     Globals.Production_State == e_Production_State.Loading ||
@@ -308,6 +313,22 @@ namespace MASAN_SERIALIZATION.Views.Dashboards
             HandScan02_Process(ipTest2.Text);
         }
 
+        private static bool TryParseCartonScan(string data, out string lane, out string code)
+        {
+            lane = null;
+            code = null;
+            if (string.IsNullOrWhiteSpace(data)) return false;
+            string[] parts = data.Split(new[] { "<p>" }, StringSplitOptions.None);
+            if (parts.Length != 2) return false;
+            string parsedLane = parts[0].Trim();
+            string parsedCode = parts[1].Trim();
+            if ((parsedLane != "SC1" && parsedLane != "SC2") ||
+                string.IsNullOrWhiteSpace(parsedCode) || parsedCode == "0") return false;
+            lane = parsedLane;
+            code = parsedCode;
+            return true;
+        }
+
         private void tcpClient1_ClientCallBack(SpT.Communications.TCP.enumClient state, string data)
         {
             switch (state)
@@ -329,8 +350,7 @@ namespace MASAN_SERIALIZATION.Views.Dashboards
                 case SpT.Communications.TCP.enumClient.RECEIVED:
                     //phân tách ký tự <p> để lấy thùng bên nào ví dụ SC1<p>123456789 là thùng bên 1
 
-                    string lane = data.Split(new string[] { "<p>" }, StringSplitOptions.None)[0];
-                    string codeContent = data.Split(new string[] { "<p>" }, StringSplitOptions.None)[1];
+                    if (!TryParseCartonScan(data, out string lane, out string codeContent)) break;
 
                     if (lane != "SC1")
                     {

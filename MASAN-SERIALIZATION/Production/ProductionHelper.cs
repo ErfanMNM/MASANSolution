@@ -1502,14 +1502,8 @@ namespace MASAN_SERIALIZATION.Production
                     }
                     int dictCount = dictCountResult.count;
 
-                    // Nếu đủ số lượng thì không cần làm gì
-                    if (dictCount >= mesCount)
-                    {
-                        string gtin = GetGTIN(orderNo);
-                        return new TResult(true, $"Dictionary đã đủ số lượng mã ({dictCount}/{mesCount}) cho GTIN {gtin}.", dictCount);
-                    }
-
-                    // Nếu thiếu, lấy danh sách mã từ MES (theo GTIN)
+                    // Cùng số lượng vẫn có thể thiếu mã mới khi MES thay bộ mã.
+                    // So sánh nội dung thay vì coi COUNT(*) là bằng chứng đã đồng bộ.
                     var mesCodesResult = getfromMES.Get_Unique_Codes_MES(orderNo);
                     if (!mesCodesResult.issuccess || mesCodesResult.data == null)
                     {
@@ -1842,18 +1836,13 @@ namespace MASAN_SERIALIZATION.Production
         #region Internal Helper Methods
         private static void Create_POLogDatabases()
         {
-            if (!Directory.Exists(@"C:\MasanSerialization\Databases"))
-            {
-                Directory.CreateDirectory(@"C:\MasanSerialization\Databases");
-            }
-
-            if (!File.Exists(POLog_dbPath))
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(POLog_dbPath)));
             {
                 using (var conn = new SQLiteConnection($"Data Source={POLog_dbPath};Version=3;"))
                 {
                     conn.Open();
                     string createTableQuery = @"
-                        CREATE TABLE ""PO"" (
+                        CREATE TABLE IF NOT EXISTS ""PO"" (
                             ""ID"" INTEGER NOT NULL UNIQUE,
                             ""orderNO"" TEXT NOT NULL,
                             ""productionDate"" TEXT NOT NULL,
@@ -2094,12 +2083,12 @@ namespace MASAN_SERIALIZATION.Production
 
                 // Bước 7: Kiểm tra và tạo các file database khác
                 string recordPath = Path.Combine(basePath, $"Record_{orderNo}.db");
-                if (!File.Exists(recordPath))
+                // File có thể đã được SQLite tạo trước khi tiến trình bị ngắt.
                 {
                     using (var conn = new SQLiteConnection($"Data Source={recordPath};Version=3;"))
                     {
                         conn.Open();
-                        string createTableQuery = @"CREATE TABLE ""Records"" (
+                        string createTableQuery = @"CREATE TABLE IF NOT EXISTS ""Records"" (
 	                                            ""ID""	INTEGER NOT NULL UNIQUE,
 	                                            ""Code""	TEXT NOT NULL DEFAULT 'FAIL',
                                                 ""cartonCode""	TEXT NOT NULL DEFAULT 0,
@@ -2120,12 +2109,11 @@ namespace MASAN_SERIALIZATION.Production
                 }
 
                 string recordCSPath = Path.Combine(basePath, $"Record_CameraSub_{orderNo}.db");
-                if (!File.Exists(recordCSPath))
                 {
                     using (var conn = new SQLiteConnection($"Data Source={recordCSPath};Version=3;"))
                     {
                         conn.Open();
-                        string createTableQuery = @"CREATE TABLE ""Records_CameraSub"" (
+                        string createTableQuery = @"CREATE TABLE IF NOT EXISTS ""Records_CameraSub"" (
 	                                            ""ID""	INTEGER NOT NULL UNIQUE,
 	                                            ""Code""	TEXT NOT NULL DEFAULT 'FAIL',
                                                 ""cartonID""	INTERGER NOT NULL DEFAULT 0,
@@ -2198,12 +2186,11 @@ namespace MASAN_SERIALIZATION.Production
 
             //kiểm tra xem bảng ghi history tất cả các result của PO đã tồn tại hay chưa, nếu chưa thì tạo mới nếu chưa thì tạo mới
             string recordAWS = Path.Combine(basePath, $"Send_AWS_Record_{orderNo}.db");
-                if (!File.Exists(recordAWS))
                 {
                     using (var conn = new SQLiteConnection($"Data Source={recordAWS};Version=3;"))
                     {
                         conn.Open();
-                        string createTableQuery = @"CREATE TABLE ""Records"" (
+                        string createTableQuery = @"CREATE TABLE IF NOT EXISTS ""Records"" (
 	                                            ""ID""	INTEGER NOT NULL UNIQUE,
 	                                            ""message_id""	TEXT NOT NULL UNIQUE,
 	                                            ""orderNo""	TEXT NOT NULL DEFAULT 0,
@@ -2226,12 +2213,11 @@ namespace MASAN_SERIALIZATION.Production
 
                 //kiểm tra xem bảng ghi history tất cả các result của PO đã tồn tại hay chưa, nếu chưa thì tạo mới nếu chưa thì tạo mới
                 string recive_AWS = Path.Combine(basePath, $"Recive_AWS_Record_{orderNo}.db");
-                if (!File.Exists(recive_AWS))
                 {
                     using (var conn = new SQLiteConnection($"Data Source={recive_AWS};Version=3;"))
                     {
                         conn.Open();
-                        string createTableQuery = @"CREATE TABLE ""Records"" (
+                        string createTableQuery = @"CREATE TABLE IF NOT EXISTS ""Records"" (
 	                                            ""ID""	INTEGER NOT NULL UNIQUE,
 	                                            ""message_id""	TEXT NOT NULL UNIQUE,
 	                                            ""status""	TEXT NOT NULL DEFAULT 0,

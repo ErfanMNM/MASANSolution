@@ -47,6 +47,28 @@ test('PO validation, storage stats and expired queue work (no socket or service 
         await t.test('stats awaits async storage stats', async () => {
             assert.equal((await route(service, 'get', '/api/queue/stats')).body.storage.totalFiles, 7);
         });
+        await t.test('PO rejects malformed, fractional and unsafe quantities before saving', async () => {
+            const body = Object.fromEntries(['orderNo','blockNo','site','factory','productionLine','productionDate','shift','lotNumber','productCode','productName','GTIN','customerOrderNo','uom'].map(key => [key, 'fake']));
+            for (const orderQty of ['25bad', '25.5', 25.5, [25], true, 2147483648, Number.MAX_SAFE_INTEGER + 1, 'Infinity']) {
+                assert.equal((await route(service, 'post', '/api/orders', { body: { ...body, orderQty } })).statusCode, 400);
+            }
+        });
+        await t.test('PO normalizes numeric quantities through the real JSON save and allocation path', async () => {
+            const body = Object.fromEntries(['orderNo','blockNo','site','factory','productionLine','productionDate','shift','lotNumber','productCode','productName','GTIN','customerOrderNo','uom'].map(key => [key, 'fake']));
+            const realManager = load('Server_Service/fileManager.js').exports;
+            let index = 0;
+            for (const orderQty of [25, '25', '3e1', ' 25 ']) {
+                const valid = load('Server_Service/PO_Service_JSON.js', { clock: clock(), modules: { './fileManager': realManager } });
+                const orderNo = `FAKE_QTY_${index++}`;
+                const result = await route(valid, 'post', '/api/orders', { body: {
+                    ...body, orderNo, orderQty, uniqueCode: Array.from({ length: 30 }, (_, i) => `FAKE_CODE_${i}`)
+                } });
+                assert.equal(result.statusCode, 200);
+                assert.equal(result.body.orderQty, Number(orderQty));
+                assert.equal((await realManager.getPOInfo(orderNo)).orderQty, Number(orderQty));
+            }
+            assert.equal(await realManager.getTotalOrderQtyByGTIN('fake'), 105);
+        });
         await t.test('queued timeout removes work so timed-out requests never mutate data later', async () => {
             const queue = service.evaluate('new RequestQueue()');
             let release, ran = false;

@@ -1,9 +1,10 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$Artifacts,
-    [string]$Coordination = 'D:\DuAn\MASANSolution-coordination\review-perf-20261127',
-    [string]$BaselineRef = '267e4675f17da0564787bb5c8a71a21b98dd25d5',
-    [ValidateSet('current','baseline','both')][string]$Mode = 'both',
+    [Parameter(Mandatory = $true)][string]$Coordination,
+    [Parameter(Mandatory = $true)][string]$SlotOwner,
+    [string]$BaselineRef,
+    [ValidateSet('current','baseline','both')][string]$Mode = 'current',
     [switch]$CompileOnly,
     [switch]$Smoke,
     [int]$ProcessTimeoutSeconds = 300
@@ -15,7 +16,9 @@ if ($target.Equals($repo, [StringComparison]::OrdinalIgnoreCase) -or $target.Sta
 if ($target.StartsWith('C:\MasanSerialization', [StringComparison]::OrdinalIgnoreCase)) { throw 'Production directories are forbidden.' }
 if (Test-Path -LiteralPath $target) { throw 'Artifact run directory must be fresh.' }
 $slot = Get-Content -LiteralPath (Join-Path $Coordination 'BUILD-SLOT.md') -Raw
-if ($slot -notmatch '(?im)^Owner:\s*(?:QA(?:\s|01a2192e-14ed-7920-9638-3a6e8fc70139)|01a2192e-14ed-7920-9638-3a6e8fc70139)') { throw 'QA does not own shared build/test slot. Obtain explicit CEO grant first.' }
+$ownerMatch = [regex]::Match($slot, '(?im)^Owner:[ \t]*([^\r\n]+)')
+if ([string]::IsNullOrWhiteSpace($SlotOwner) -or -not $ownerMatch.Success -or $ownerMatch.Groups[1].Value.Trim() -cne $SlotOwner.Trim() -or $slot -notmatch '(?im)^State:[ \t]*HELD[ \t]*\r?$') { throw 'BUILD-SLOT must be HELD by the exact supplied SlotOwner. Obtain explicit CEO grant first.' }
+if ($Mode -ne 'current' -and [string]::IsNullOrWhiteSpace($BaselineRef)) { throw 'Baseline/both requires an explicit BaselineRef available in this repository.' }
 New-Item -ItemType Directory -Path $target | Out-Null
 
 function SourceCheckpoint {

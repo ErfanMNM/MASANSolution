@@ -72,6 +72,7 @@ class DatabasePool {
 
     // Wrapper methods for database operations
     async get(sql, params = []) {
+        if (typeof sql !== 'string' || sql.trim() === '') throw new TypeError('SQL phải là chuỗi không rỗng.');
         const connection = await this.getConnection();
         return new Promise((resolve, reject) => {
             
@@ -94,6 +95,7 @@ class DatabasePool {
     }
 
     async all(sql, params = []) {
+        if (typeof sql !== 'string' || sql.trim() === '') throw new TypeError('SQL phải là chuỗi không rỗng.');
         const connection = await this.getConnection();
         return new Promise((resolve, reject) => {
             
@@ -116,6 +118,7 @@ class DatabasePool {
     }
 
     async run(sql, params = []) {
+        if (typeof sql !== 'string' || sql.trim() === '') throw new TypeError('SQL phải là chuỗi không rỗng.');
         const connection = await this.getConnection();
         return new Promise((resolve, reject) => {
             const self = this;

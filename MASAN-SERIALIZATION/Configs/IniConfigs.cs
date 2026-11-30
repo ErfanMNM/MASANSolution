@@ -1,6 +1,7 @@
 ﻿using Sunny.UI;
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
@@ -11,6 +12,32 @@ namespace MASAN_SERIALIZATION.Configs
     [ConfigFile("Configs\\MSC.ini")]
     public class AppConfigs : IniConfig<AppConfigs>
     {
+        public void SaveChecked()
+        {
+            SaveCheckedToFile(Path.GetFullPath(ConfigFile), path => Save(path));
+        }
+
+        internal static void SaveCheckedToFile(string destinationPath, Action<string> serialize)
+        {
+            destinationPath = Path.GetFullPath(destinationPath);
+            string directory = Path.GetDirectoryName(destinationPath);
+            Directory.CreateDirectory(directory);
+            string temporaryPath = Path.Combine(directory, "." + Path.GetFileName(destinationPath) + "." + Guid.NewGuid().ToString("N") + ".tmp");
+            try
+            {
+                serialize(temporaryPath);
+                if (!File.Exists(temporaryPath) || new FileInfo(temporaryPath).Length == 0)
+                    throw new IOException("Thư viện cấu hình không tạo được file cấu hình tạm.");
+                if (File.Exists(destinationPath))
+                    File.Replace(temporaryPath, destinationPath, null);
+                else
+                    File.Move(temporaryPath, destinationPath);
+            }
+            finally
+            {
+                if (File.Exists(temporaryPath)) File.Delete(temporaryPath);
+            }
+        }
 
         [ConfigSection("APP")]
         public bool TwoFA_Enabled { get; set; } // Bật/Tắt tính năng xác thực hai yếu tố

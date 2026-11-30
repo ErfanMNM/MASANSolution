@@ -24,7 +24,9 @@ namespace MASAN_SERIALIZATION.Views.ProductionInfo
 
         private LogHelper<e_LogType> _pageLogger;
         private int _processCounter = 10;
-        private bool IsRender = false;
+        private volatile bool IsRender = false;
+        private volatile string _validatedOrderNo;
+        private readonly object _renderLock = new object();
 
         private readonly BackgroundWorker _mainProcessWorker = new BackgroundWorker()
         {
@@ -251,7 +253,7 @@ namespace MASAN_SERIALIZATION.Views.ProductionInfo
         {
             TResult lastPOResult = Globals.ProductionData.getDataPO.GetLastPO();
 
-            if (lastPOResult.issuccess)
+            if (lastPOResult.issuccess && lastPOResult.data != null && lastPOResult.data.Rows.Count > 0)
             {
                 ProcessLastPOSuccess(lastPOResult);
             }
@@ -360,9 +362,7 @@ namespace MASAN_SERIALIZATION.Views.ProductionInfo
             TResult orderDetailResult = Globals.ProductionData.getfromMES.ProductionOrder_Detail(Globals.ProductionData.orderNo);
             if (orderDetailResult.issuccess && ipOrderNO.Items.Count > 0)
             {
-                // Kiểm tra PO đang chạy dở dang và kiểm tra dictionary
-                Task.Run(() => CheckRunningPOAndDictionary(Globals.ProductionData.orderNo));
-
+                // Dictionary được bổ sung đồng bộ trong ExecuteSavingProcess trước khi Ready.
                 Globals.Production_State = e_Production_State.Loading;
             }
             else
@@ -537,7 +537,7 @@ namespace MASAN_SERIALIZATION.Views.ProductionInfo
 
         private void HandleSavingState()
         {
-            if (ValidateOrderForSaving() && !_savingWorker.IsBusy)
+            if (!_savingWorker.IsBusy && ValidateOrderForSaving())
             {
                 this.InvokeIfRequired(() =>
                 {
@@ -549,6 +549,12 @@ namespace MASAN_SERIALIZATION.Views.ProductionInfo
 
         private bool ValidateOrderForSaving()
         {
+            if (IsRender || _validatedOrderNo != ipOrderNO.Text || opOrderQty.Text.ToInt32() <= 0)
+            {
+                SetEditMode();
+                Globals.Production_State = e_Production_State.Editing;
+                return false;
+            }
             if (Globals.ProductionData.getDataPO.Is_PO_Deleted(ipOrderNO.Text))
             {
                 this.ShowErrorDialog("Lỗi PP02: Đơn hàng đã bị xóa, Vui lòng chọn đơn hàng khác.");
@@ -774,8 +780,12 @@ namespace MASAN_SERIALIZATION.Views.ProductionInfo
             switch (Globals.Production_State)
             {
                 case e_Production_State.NoSelectedPO:
-                    HandlePOClickInEditingState();
-                   // Globals.Production_State = e_Production_State.Editing;
+                    if (!TryEnterEditing(e_Production_State.NoSelectedPO))
+                    {
+                        btnPO.Enabled = true;
+                        return;
+                    }
+                    SetEditMode();
                     break;
                 case e_Production_State.Ready:
                     HandlePOClickInReadyState();
@@ -813,6 +823,8 @@ namespace MASAN_SERIALIZATION.Views.ProductionInfo
                 _pageLogger.WriteLogAsync(Globals.CurrentUser.Username, e_LogType.Error, 
                     $"Lấy thông tin số lượng mã code thất bại: {recordCountResult.message}");
                 this.ShowErrorDialog($"Lỗi PP07: {recordCountResult.message}");
+                btnPO.Enabled = true;
+                return;
             }
 
             opCZRunCount.Text = recordCountResult.count.ToString();
@@ -820,33 +832,34 @@ namespace MASAN_SERIALIZATION.Views.ProductionInfo
             if (recordCountResult.count > 0 || Globals.ProductionData.counter.totalCount > 0)
             {
                 this.ShowErrorDialog("Lỗi PP097: Đơn hàng đã sản xuất, không thể đổi đơn khác.");
+                btnPO.Enabled = true;
                 return;
             }
 
-            Globals.ProductionData.getfromMES.MES_Load_OrderNo_ToComboBox(ipOrderNO);
-
-            if (ipOrderNO.Items.Count == 0)
-            {
-                this.ShowErrorDialog("Lỗi PP042: Không có đơn hàng nào trong hệ thống MES, Vui lòng liên hệ quản trị viên.");
-                if (!TryEnterEditing(e_Production_State.Ready))
-                {
-                    btnPO.Enabled = true;
-                    return;
-                }
-                SetEditMode();
-                return;
-            }
-
+            // Chặn camera/persistence trước khi thay DataSource làm đổi lựa chọn PO.
             if (!TryEnterEditing(e_Production_State.Ready))
             {
                 btnPO.Enabled = true;
                 return;
             }
             SetEditMode();
+            Globals.ProductionData.getfromMES.MES_Load_OrderNo_ToComboBox(ipOrderNO);
+
+            if (ipOrderNO.Items.Count == 0)
+            {
+                this.ShowErrorDialog("Lỗi PP042: Không có đơn hàng nào trong hệ thống MES, Vui lòng liên hệ quản trị viên.");
+                return;
+            }
         }
 
         private void HandlePOClickInEditingState()
         {
+            if (IsRender || _validatedOrderNo != ipOrderNO.Text)
+            {
+                this.ShowErrorDialog("Vui lòng chọn PO và đợi thông tin đơn hàng được kiểm tra đầy đủ.");
+                btnPO.Enabled = true;
+                return;
+            }
             ConfigureSavingMode();
             Globals.Production_State = e_Production_State.Saving;
         }
@@ -872,6 +885,7 @@ namespace MASAN_SERIALIZATION.Views.ProductionInfo
         {
             if (Globals.Production_State == e_Production_State.Editing || Globals.Production_State == e_Production_State.Loading)
             {
+                _validatedOrderNo = null;
                 Globals.Log.WriteLogAsync(Globals.CurrentUser.Username, e_LogType.UserAction, $"Người dùng chọn đơn hàng: {ipOrderNO.Text}");
                 Task.Run(()=> RenderOrderInfo());
             }
@@ -917,27 +931,40 @@ namespace MASAN_SERIALIZATION.Views.ProductionInfo
 
         private void PrepareProductionData()
         {
-            Thread.Sleep(1000);
-            TResult recordsResult = Globals.ProductionData.getDataPO.Get_Records_CameraSub(ipOrderNO.Text);
-            
-            if (!recordsResult.issuccess)
+            try
             {
-                _pageLogger.WriteLogAsync(Globals.CurrentUser.Username, e_LogType.Error, 
-                    $"Lấy dữ liệu đơn hàng thất bại: {recordsResult.message}");
-                this.ShowErrorDialog($"Lỗi PP05: {recordsResult.message}");
-                return;
-            }
+                Thread.Sleep(1000);
+                TResult recordsResult = Globals.ProductionData.getDataPO.Get_Records_CameraSub(ipOrderNO.Text);
+                if (!recordsResult.issuccess)
+                {
+                    _pageLogger.WriteLogAsync(Globals.CurrentUser.Username, e_LogType.Error,
+                        $"Lấy dữ liệu đơn hàng thất bại: {recordsResult.message}");
+                    this.ShowErrorDialog($"Lỗi PP05: {recordsResult.message}");
+                    RestoreAfterRunning();
+                    return;
+                }
 
-            ResetCounters();
-            CalculateCounters(recordsResult.data);
-
-            if (Globals.ProductionData.counter.totalCount == 0)
-            {
-                Globals.Production_State = e_Production_State.Pushing_new_PO_to_PLC;
+                ResetCounters();
+                CalculateCounters(recordsResult.data);
+                bool started = false;
+                lock (Globals.PoTransitionLock)
+                {
+                    if (Globals.Production_State == e_Production_State.Ready && !Globals_Database.HasPendingWork)
+                    {
+                        Globals.Production_State = Globals.ProductionData.counter.totalCount == 0
+                            ? e_Production_State.Pushing_new_PO_to_PLC
+                            : e_Production_State.Pushing_continue_PO_to_PLC;
+                        started = true;
+                    }
+                }
+                if (!started) RestoreAfterRunning();
             }
-            else
+            catch (Exception ex)
             {
-                Globals.Production_State = e_Production_State.Pushing_continue_PO_to_PLC;
+                _pageLogger.WriteLogAsync(Globals.CurrentUser.Username, e_LogType.Error,
+                    $"Lỗi khi chuẩn bị sản xuất: {ex.Message}");
+                RestoreAfterRunning();
+                this.ShowErrorDialog($"Lỗi PP05: {ex.Message}");
             }
         }
 
@@ -977,6 +1004,12 @@ namespace MASAN_SERIALIZATION.Views.ProductionInfo
                 return;
             }
 
+            if (!TryEnterEditing(e_Production_State.Ready))
+            {
+                btnProductionDate.Enabled = true;
+                this.ShowErrorDialog("Vui lòng đợi dữ liệu đang xử lý được lưu xong trước khi sửa ngày sản xuất.");
+                return;
+            }
             ConfigureProductionDateEditMode();
         }
 
@@ -1001,8 +1034,10 @@ namespace MASAN_SERIALIZATION.Views.ProductionInfo
 
             if (saveResult.issucces)
             {
+                Globals.ProductionData.productionDate = ipProductionDate.Value.ToString("yyyy-MM-dd HH:mm:ss");
                 this.ShowSuccessTip("Lưu ngày sản xuất thành công");
                 RestoreProductionDateMode();
+                Globals.Production_State = e_Production_State.Ready;
             }
             else
             {
@@ -1012,7 +1047,6 @@ namespace MASAN_SERIALIZATION.Views.ProductionInfo
             }
 
             btnProductionDate.Enabled = true;
-            Globals.Production_State = e_Production_State.Ready;
         }
 
         private void RestoreProductionDateMode()
@@ -1032,18 +1066,25 @@ namespace MASAN_SERIALIZATION.Views.ProductionInfo
 
         public void RenderOrderInfo()
         {
+            // Một tác vụ cũ không được ghi thông tin PO lên lựa chọn mới.
+            lock (_renderLock)
+            {
             IsRender = true;
+            _validatedOrderNo = null;
             try
             {
-                TResult orderInfoResult = Globals.ProductionData.getfromMES.ProductionOrder_Detail(ipOrderNO.Text);
+                string selectedOrder = null;
+                this.InvokeIfRequired(() => selectedOrder = ipOrderNO.Text);
+                TResult orderInfoResult = Globals.ProductionData.getfromMES.ProductionOrder_Detail(selectedOrder);
                 //lấy thông tin productionDate đã chỉnh
-                var POlog = Globals.ProductionData.getDataPO.Get_PO_Run_History_By_OrderNo(ipOrderNO.Text);
+                var POlog = Globals.ProductionData.getDataPO.Get_PO_Run_History_By_OrderNo(selectedOrder);
 
                 if (POlog.issucess && POlog.logPO.Rows.Count > 0)
                 {
                     this.InvokeIfRequired(() =>
                     {
-                        ipProductionDate.Value = DateTime.Parse(POlog.logPO.Rows[0]["productionDate"].ToString());
+                        if (ipOrderNO.Text == selectedOrder)
+                            ipProductionDate.Value = DateTime.Parse(POlog.logPO.Rows[0]["productionDate"].ToString());
                     });
 
                 }
@@ -1056,22 +1097,29 @@ namespace MASAN_SERIALIZATION.Views.ProductionInfo
                     return;
                 }
 
-                ValidateDatabaseFile(orderInfoResult.data);
-                TResult codeCountResult = GetCodeCount();
-                UpdateOrderInfoUI(orderInfoResult, codeCountResult);
+                if (!ValidateDatabaseFile(orderInfoResult.data, selectedOrder)) return;
+                TResult codeCountResult = Globals.ProductionData.getfromMES.Get_Unique_Code_MES_Count(selectedOrder);
+                if (!codeCountResult.issuccess) return;
+                this.InvokeIfRequired(() =>
+                {
+                    if (ipOrderNO.Text != selectedOrder) return;
+                    UpdateOrderInfoUI(orderInfoResult, codeCountResult);
+                    _validatedOrderNo = selectedOrder;
+                });
                 LoadCountersAsync();
             }
             finally
             {
                 IsRender = false;
             }
+            }
         }
 
-        private void ValidateDatabaseFile(DataTable PO)
+        private bool ValidateDatabaseFile(DataTable PO, string selectedOrder)
         {
             string orderQty = PO.Rows[0]["orderQty"].ToString();
 
-            var checkResult = Globals.ProductionData.Check_Database_File(ipOrderNO.Text,
+            var checkResult = Globals.ProductionData.Check_Database_File(selectedOrder,
                 orderQty);
             if (!checkResult.issucess)
             {
@@ -1079,6 +1127,7 @@ namespace MASAN_SERIALIZATION.Views.ProductionInfo
                     $"Không tìm thấy dữ liệu đơn hàng: {ipOrderNO.Text}");
                 this.ShowErrorDialog($"Lỗi EA001, Vui lòng liên hệ nhà cung cấp để kiểm tra lỗi này, Đây là lỗi VÔ CÙNG NGHIÊM TRỌNG");
             }
+            return checkResult.issucess;
         }
 
         private TResult GetCodeCount()
@@ -1358,11 +1407,6 @@ namespace MASAN_SERIALIZATION.Views.ProductionInfo
             {
                 if (!SaveProductionData()) return;
 
-                // Clear tất cả dictionaries trước khi load PO mới
-                Globals_Database.Dictionary_ProductionCode_Data.Clear();
-                Globals_Database.Dictionary_ProductionCode_CameraSub_Data.Clear();
-                Globals_Database.Dictionary_ProductionCarton_Data.Clear();
-
                 // QUAN TRỌNG: Kiểm tra và tạo database trước khi load records
                 var checkDbResult = Globals.ProductionData.Check_Database_File(
                     ipOrderNO.Text,
@@ -1388,15 +1432,24 @@ namespace MASAN_SERIALIZATION.Views.ProductionInfo
                     return;
                 }
 
+                // Chờ refill hoàn tất trước khi cho camera nạp dictionary và nhận mã.
+                var refillResult = Globals.ProductionData.getDataPO.Check_And_Add_Missing_Codes_To_Dictionary(
+                    Globals.ProductionData.orderNo, Globals.ProductionData.getfromMES);
+                if (!refillResult.issuccess)
+                {
+                    HandleSaveError(refillResult.message);
+                    return;
+                }
+                Globals_Database.Dictionary_ProductionCode_Data.Clear();
+                Globals_Database.Dictionary_ProductionCode_CameraSub_Data.Clear();
+                Globals_Database.Dictionary_ProductionCarton_Data.Clear();
                 ResetAndCalculateCounters(recordsResult);
 
                 SaveToDatabase();
             }
             catch (Exception ex)
             {
-                _pageLogger.WriteLogAsync(Globals.CurrentUser.Username, e_LogType.Error,
-                    $"Lỗi khi lưu thông tin đơn hàng: {ex.Message}");
-                this.ShowErrorDialog($"Lỗi PP088: {ex.Message}");
+                HandleSaveException(ex);
             }
         }
 

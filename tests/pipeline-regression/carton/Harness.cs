@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
@@ -68,6 +69,25 @@ namespace CartonRegression
         public void Scan(bool firstLane, string code)
         {
             if (firstLane) HandScan01_Process(code); else HandScan02_Process(code);
+        }
+        public bool ParseScan(string data, out string lane, out string code)
+        {
+            var parser = typeof(CartonHarness).GetMethod("TryParseCartonScan", BindingFlags.Static | BindingFlags.NonPublic);
+            Program.Check(parser != null, "production TCP carton parser was not extracted");
+            object[] arguments = { data, null, null };
+            bool accepted = (bool)parser.Invoke(null, arguments);
+            lane = (string)arguments[1];
+            code = (string)arguments[2];
+            return accepted;
+        }
+        public bool AssignDirect(string code, bool firstLane, out bool duplicate)
+        {
+            var assign = typeof(CartonHarness).GetMethod("TryAssignCartonCode", BindingFlags.Instance | BindingFlags.NonPublic);
+            Program.Check(assign != null, "production atomic carton helper was not extracted");
+            object[] arguments = { code, Globals.ProductionData.orderNo, firstLane, false };
+            bool accepted = (bool)assign.Invoke(this, arguments);
+            duplicate = (bool)arguments[3];
+            return accepted;
         }
         private void InvokeIfRequired(Action action)
         {
@@ -202,6 +222,56 @@ namespace CartonRegression
             Globals.ProductionData.orderNo = "PO-B";
             Check(record.cartonCode == "OWNER-A-CODE" && record.orderNo == "PO-A" && record.Start_Datetime != "changed", "queue snapshot aliases mutable carton");
         }
+        static void InvalidCodes()
+        {
+            foreach (string value in new[] { null, "", " ", "\t\r\n", "0", " 0 " })
+                foreach (bool first in new[] { true, false })
+                {
+                    Reset();
+                    new CartonHarness().Scan(first, value);
+                    Check(Globals_Database.Update_Product_To_Record_Carton_Queue.IsEmpty, "invalid carton code queued a record");
+                    Check(Globals_Database.Dictionary_ProductionCarton_Data.Values.All(x => x.cartonCode == "0" && x.Start_Datetime == "0"), "invalid carton code changed carton state");
+                }
+        }
+        static void InvalidTcpFrames()
+        {
+            var harness = new CartonHarness();
+            foreach (string value in new[] {
+                null, "", " ", "SC1", "SC1<p>", "SC2<p> \r\n", "SC1<p>0", "SC2<p> 0 ",
+                "<p>CODE", "SC3<p>CODE", "sc1<p>CODE", "SC1<p>CODE<p>EXTRA", "SC1<p>CODE<p>",
+                "SC1<p>FIRST\r\nSC2<p>SECOND"
+            })
+            {
+                Reset();
+                string lane, code;
+                Check(!harness.ParseScan(value, out lane, out code), "invalid TCP frame accepted: " + (value ?? "<null>"));
+                Check(Globals_Database.Update_Product_To_Record_Carton_Queue.IsEmpty && Globals_Database.Dictionary_ProductionCarton_Data.Values.All(x => x.cartonCode == "0"), "TCP parser mutated production state");
+            }
+        }
+        static void ValidTcpFrames()
+        {
+            var harness = new CartonHarness();
+            foreach (string wantedLane in new[] { "SC1", "SC2" })
+            {
+                Reset();
+                string lane, code;
+                Check(harness.ParseScan(wantedLane + "<p>  CARTON-TCP  \r\n", out lane, out code), "valid TCP frame rejected");
+                Check(lane == wantedLane && code == "CARTON-TCP", "TCP parser changed lane or failed to trim carton code");
+                Check(Globals_Database.Update_Product_To_Record_Carton_Queue.IsEmpty, "TCP parser performed assignment before dispatch");
+            }
+        }
+        static void InvalidDirectAssignments()
+        {
+            foreach (string value in new[] { null, "", " ", "\t\r\n", "0", " 0 " })
+                foreach (bool first in new[] { true, false })
+                {
+                    Reset();
+                    bool duplicate;
+                    Check(!new CartonHarness().AssignDirect(value, first, out duplicate), "atomic helper accepted invalid carton code");
+                    Check(!duplicate, "invalid carton code was classified as duplicate");
+                    Check(Globals_Database.Update_Product_To_Record_Carton_Queue.IsEmpty && Globals_Database.Dictionary_ProductionCarton_Data.Values.All(x => x.cartonCode == "0" && x.Start_Datetime == "0"), "atomic helper mutated state for invalid carton code");
+                }
+        }
         public static int Main(string[] args)
         {
             if (args.Length != 2) return 64;
@@ -218,6 +288,10 @@ namespace CartonRegression
                     Run("transition_after_capture_blocks_assignment", TransitionAfterCapture);
                     Run("occupied_wrong_owner_missing_target", TargetGuards);
                     Run("queue_owner_and_values_immutable", ImmutableSnapshot);
+                    Run("invalid_carton_codes_leave_state_unchanged", InvalidCodes);
+                    Run("invalid_direct_assignment_leaves_state_unchanged", InvalidDirectAssignments);
+                    Run("invalid_tcp_carton_frames_are_rejected", InvalidTcpFrames);
+                    Run("valid_tcp_carton_frames_preserve_lane_and_trim_code", ValidTcpFrames);
                 }
                 File.WriteAllText(args[1], new JavaScriptSerializer().Serialize(new { mode = args[0], passedGroups = Passed, expectedDefects = ExpectedDefects, unexpectedFailures = 0, productConformant = !Before, results = Results }));
                 return 0;

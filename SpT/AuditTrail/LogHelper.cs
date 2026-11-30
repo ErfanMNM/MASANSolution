@@ -9,6 +9,42 @@ using System.Threading.Tasks;
 
 namespace SpT.Logs
 {
+    public static class LogFlushRegistry
+    {
+        private static readonly object Sync = new object();
+        private static readonly HashSet<Action> Flushers = new HashSet<Action>();
+
+        internal static void Register(Action flush)
+        {
+            lock (Sync) Flushers.Add(flush);
+        }
+
+        internal static void Unregister(Action flush)
+        {
+            lock (Sync) Flushers.Remove(flush);
+        }
+
+        public static void FlushAll()
+        {
+            Action[] snapshot;
+            lock (Sync)
+            {
+                snapshot = new Action[Flushers.Count];
+                Flushers.CopyTo(snapshot);
+            }
+
+            var errors = new List<Exception>();
+            foreach (var flush in snapshot)
+            {
+                try { flush(); }
+                catch (Exception ex) { errors.Add(ex); }
+            }
+
+            if (errors.Count > 0)
+                throw new AggregateException("Không thể hoàn tất hàng rào ghi của một hoặc nhiều nhật ký.", errors);
+        }
+    }
+
     public class LogEntry<TAction> where TAction : struct, IConvertible
     {
         public int Id { get; set; }
@@ -23,10 +59,25 @@ namespace SpT.Logs
 
     public class LogHelper<TAction> : IDisposable where TAction : struct, IConvertible
     {
+        private abstract class QueueItem { }
+
+        private sealed class EntryItem : QueueItem
+        {
+            public LogEntry<TAction> Entry;
+        }
+
+        private sealed class FlushItem : QueueItem
+        {
+            public readonly TaskCompletionSource<bool> Completion =
+                new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
         private readonly string _dbPath;
         private readonly string _connectionString;
-        private readonly BlockingCollection<LogEntry<TAction>> _logQueue = new BlockingCollection<LogEntry<TAction>>();
+        private readonly BlockingCollection<QueueItem> _logQueue = new BlockingCollection<QueueItem>();
         private readonly Task _logWorker;
+        private readonly object _queueSync = new object();
+        private bool _disposed;
 
         public LogHelper(string dbPath)
         {
@@ -39,6 +90,7 @@ namespace SpT.Logs
 
             _logWorker = Task.Factory.StartNew(ProcessLogQueue,
                 TaskCreationOptions.LongRunning);
+            LogFlushRegistry.Register(Flush);
         }
 
         private void InitDatabase()
@@ -98,8 +150,40 @@ namespace SpT.Logs
                 JsonParams = jsonParams ?? ""
             };
 
-            _logQueue.Add(entry);
+            lock (_queueSync)
+            {
+                if (_logWorker.IsFaulted) _logWorker.GetAwaiter().GetResult();
+                _logQueue.Add(new EntryItem { Entry = entry });
+            }
             return Task.CompletedTask;
+        }
+
+        private void Flush()
+        {
+            FlushItem barrier = null;
+            bool waitForCompletedWorker;
+            lock (_queueSync)
+            {
+                waitForCompletedWorker = _disposed;
+                if (!waitForCompletedWorker)
+                {
+                    if (_logWorker.IsCompleted)
+                        _logWorker.GetAwaiter().GetResult();
+                    barrier = new FlushItem();
+                    _logQueue.Add(barrier);
+                }
+            }
+
+            if (waitForCompletedWorker)
+            {
+                _logWorker.GetAwaiter().GetResult();
+                return;
+            }
+
+            var finished = Task.WhenAny(barrier.Completion.Task, _logWorker).GetAwaiter().GetResult();
+            if (!ReferenceEquals(finished, barrier.Completion.Task))
+                _logWorker.GetAwaiter().GetResult();
+            barrier.Completion.Task.GetAwaiter().GetResult();
         }
 
         private void ProcessLogQueue()
@@ -107,15 +191,21 @@ namespace SpT.Logs
             using (var conn = new SQLiteConnection(_connectionString))
             {
                 conn.Open();
+                Exception storageFailure = null;
 
-                while (!_logQueue.IsCompleted)
+                foreach (var item in _logQueue.GetConsumingEnumerable())
                 {
-                    LogEntry<TAction> entry = null;
+                    var barrier = item as FlushItem;
+                    if (barrier != null)
+                    {
+                        if (storageFailure == null) barrier.Completion.TrySetResult(true);
+                        else barrier.Completion.TrySetException(storageFailure);
+                        continue;
+                    }
+
+                    var entry = ((EntryItem)item).Entry;
                     try
                     {
-                        if (!_logQueue.TryTake(out entry, Timeout.Infinite))
-                            continue;
-
                         using (var cmd = conn.CreateCommand())
                         {
                             cmd.CommandText = @"
@@ -131,10 +221,6 @@ namespace SpT.Logs
                             cmd.ExecuteNonQuery();
                         }
                     }
-                    catch (OperationCanceledException)
-                    {
-                        break;
-                    }
                     catch (Exception ex)
                     {
                         try
@@ -145,6 +231,7 @@ namespace SpT.Logs
                             if (entry != null)
                             {
                                 sb.AppendLine($"User: {entry.User}");
+                                sb.AppendLine($"Code: {entry.Code}");
                                 sb.AppendLine($"Action: {entry.Action}");
                                 sb.AppendLine($"Description: {entry.Description}");
                                 sb.AppendLine($"JsonParams: {entry.JsonParams}");
@@ -154,12 +241,13 @@ namespace SpT.Logs
 
                             File.AppendAllText(fallbackPath, sb.ToString(), Encoding.UTF8);
                         }
-                        catch
+                        catch (Exception fallbackError)
                         {
-                            // bỏ qua nếu lỗi fallback
+                            storageFailure = new AggregateException("Không thể ghi nhật ký vào SQLite và file dự phòng.", ex, fallbackError);
                         }
                     }
                 }
+                if (storageFailure != null) throw storageFailure;
             }
         }
 
@@ -284,8 +372,16 @@ namespace SpT.Logs
 
         public void Dispose()
         {
-            _logQueue.CompleteAdding();
-            _logWorker.Wait();
+            lock (_queueSync)
+            {
+                if (!_disposed)
+                {
+                    _disposed = true;
+                    _logQueue.CompleteAdding();
+                }
+            }
+            try { _logWorker.Wait(); }
+            finally { LogFlushRegistry.Unregister(Flush); }
         }
     }
 }

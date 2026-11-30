@@ -1,5 +1,6 @@
 using MASAN_SERIALIZATION.Configs;
 using MASAN_SERIALIZATION.Diaglogs;
+using MASAN_SERIALIZATION.Production;
 using SpT.Auth;
 using Sunny.UI;
 using System;
@@ -27,11 +28,7 @@ namespace MASAN_SERIALIZATION.Views.Settings
             {
                 GenerateConfigControls();
                 LoadCurrentConfig();
-                if(Globals.CurrentUser.Username == "sa")
-                {
-                    btnReset.Enabled = true;
-                    btnSave.Enabled = true;
-                }
+                UpdateConfigPermissions();
             }
             catch (Exception ex)
             {
@@ -429,6 +426,11 @@ namespace MASAN_SERIALIZATION.Views.Settings
 
         private void btnSave_Click(object sender, EventArgs e)
         {
+            if (!CanEditConfig())
+            {
+                this.ShowErrorTip("Chỉ tài khoản sa được thay đổi cấu hình hệ thống.");
+                return;
+            }
             try
             {
                 var config = AppConfigs.Current;
@@ -462,9 +464,12 @@ namespace MASAN_SERIALIZATION.Views.Settings
                 }
 
                 // Lưu config
-                foreach (var pending in pendingValues)
-                    pending.Key.SetValue(config, pending.Value);
-                config.Save();
+                if (!TryApplyConfigChange(() => ApplyConfigTransaction(config, () =>
+                {
+                    foreach (var pending in pendingValues)
+                        pending.Key.SetValue(config, pending.Value);
+                    config.SaveChecked();
+                }))) return;
                 
                 this.ShowSuccessTip("Cài đặt đã được lưu thành công!");
             }
@@ -476,12 +481,21 @@ namespace MASAN_SERIALIZATION.Views.Settings
 
         private void btnReset_Click(object sender, EventArgs e)
         {
+            if (!CanEditConfig())
+            {
+                this.ShowErrorTip("Chỉ tài khoản sa được thay đổi cấu hình hệ thống.");
+                return;
+            }
              var result = this.ShowAskDialog("Bạn có chắc muốn khôi phục cài đặt mặc định không?");
             if (result)
             {
                 try
                 {
-                    AppConfigs.Current.SetDefault();
+                    if (!TryApplyConfigChange(() =>
+                    {
+                        var config = AppConfigs.Current;
+                        ApplyConfigTransaction(config, () => config.SetDefault());
+                    })) return;
                     LoadCurrentConfig();
                     this.ShowSuccessTip("Đã khôi phục cài đặt mặc định!");
                 }
@@ -490,6 +504,63 @@ namespace MASAN_SERIALIZATION.Views.Settings
                     this.ShowErrorTip($"Lỗi khôi phục cài đặt: {ex.Message}");
                 }
             }
+        }
+
+        private bool CanEditConfig()
+        {
+            return string.Equals(Globals.CurrentUser?.Username, "sa", StringComparison.Ordinal);
+        }
+
+        private static void ApplyConfigTransaction(AppConfigs config, Action change)
+        {
+            var originalValues = typeof(AppConfigs).GetProperties(BindingFlags.Public | BindingFlags.Instance)
+                .Where(property => property.CanRead && property.CanWrite && property.DeclaringType == typeof(AppConfigs))
+                .ToDictionary(property => property, property => property.GetValue(config));
+            try
+            {
+                change();
+            }
+            catch (Exception changeError)
+            {
+                var restoreErrors = new List<Exception>();
+                foreach (var original in originalValues)
+                {
+                    try { original.Key.SetValue(config, original.Value); }
+                    catch (Exception restoreError) { restoreErrors.Add(restoreError); }
+                }
+                if (restoreErrors.Count > 0)
+                {
+                    restoreErrors.Insert(0, changeError);
+                    throw new AggregateException("Lưu cấu hình thất bại và không thể khôi phục đầy đủ cấu hình trong bộ nhớ.", restoreErrors);
+                }
+                throw;
+            }
+        }
+
+        private void UpdateConfigPermissions()
+        {
+            bool canEdit = CanEditConfig();
+            btnReset.Enabled = canEdit;
+            btnSave.Enabled = canEdit;
+        }
+
+        private bool TryApplyConfigChange(Action change)
+        {
+            string error = null;
+            lock (Globals.PoTransitionLock)
+            {
+                var state = Globals.Production_State;
+                if (!CanEditConfig())
+                    error = "Chỉ tài khoản sa được thay đổi cấu hình hệ thống.";
+                else if (Globals_Database.HasPendingWork ||
+                    (state != e_Production_State.NoSelectedPO && state != e_Production_State.Completed))
+                    error = "Chỉ thay đổi cấu hình khi chưa chọn PO hoặc PO đã hoàn tất và không còn dữ liệu chờ xử lý.";
+                else
+                    change();
+            }
+            if (error == null) return true;
+            this.ShowErrorTip(error);
+            return false;
         }
 
         private void ShowVirtualKeyboard(Control textControl, string propertyName)
@@ -546,6 +617,7 @@ namespace MASAN_SERIALIZATION.Views.Settings
         
         private void PSettings_Initialize(object sender, EventArgs e)
         {
+            UpdateConfigPermissions();
             uc_UserSetting1.CurrentUserName = Globals.CurrentUser.Username; // Thiết lập tên người dùng hiện tại
             uc_UserSetting1.INIT(); // Khởi tạo thông tin người dùng
             uc_UserManager1.CurrentUserName = Globals.CurrentUser.Username; // Thiết lập tên người dùng hiện tại

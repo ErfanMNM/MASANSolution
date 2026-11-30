@@ -37,7 +37,7 @@ Optional arguments: `-Iterations 1..1000` (default 1000 per direct lookup scenar
 - The template and every healthy PO database contain exactly **200000 rows and 200000 distinct synthetic codes**, enforced by a `UNIQUE Code` constraint and executable row-count assertions. `PO200000` is the current PO. Same-month/same-GTIN fixtures have 1 and 5 old PO databases, each independently tracking the same code population. Database setup and copy time are reported separately.
 - Regression checks cover sibling activation, negative/nonzero status, inactive code, missing code, current-PO exclusion, exact bulk union/deduplication, first PO, missing metadata, and auxiliary database exclusions.
 - A corrupt old database and a valid SQLite old database lacking `UniqueCodes` are tested separately alongside a healthy sibling. Both APIs must fail closed. `-ExpectBaseline` records the original fail-open observations as `expected_defect`, **not passed product checks**. A baseline run can exit 0 to indicate successful capture while `ProductConformant=false`; inspect `RunOutcome` and defect counts. Current runs omit this flag and return nonzero on fail-open behavior.
-- A separate bounded contention probe changes a synthetic sibling to DELETE journal mode, holds `BEGIN EXCLUSIVE`, starts the actual direct lookup on a background task, and releases the lock in `finally` after a target 250 ms. It records actual lock hold/query duration and whether the call returned before release. A 5-second start/completion guard fails the harness on an unexpected hang. Other healthy fixtures use WAL, as production database creation does. This is a blocking observation, not a product timeout or an SLA assertion.
+- Probe contention riêng xác minh journal mode DELETE và lookup inactive khỏe trước khi giữ `BEGIN EXCLUSIVE` khoảng 250 ms. Nó ghi ticks query-complete/release-start/released để phân loại: nếu lời gọi hoàn tất khi khóa còn giữ thì bắt buộc fail-closed với lỗi PH05403/locked và data null; nếu chồng thời điểm nhả khóa thì ghi rõ overlap. Sau ROLLBACK, worker hoàn tất và blocker được dispose, nó gọi DAO mới hai lần: inactive bắt buộc success, active bắt buộc nhận đúng duplicate. Không tái dùng kết quả lúc khóa để gọi là recovery; không clear pool để ép phục hồi. Blocker dùng Pooling=False, production connection không bị thay cấu hình. Guard chờ 5 giây bắt hang; metrics không phải SLA timeout của sản phẩm. Các fixture khỏe khác dùng WAL.
 - A write regression calls actual compiled `PostDB.Update_Active_Status` to store a final carton and nonzero sub-camera timestamp, then applies an older main-camera snapshot containing `cartonCode="pending"` and an empty sub-camera timestamp. Direct SQLite readback must retain both final values. Baseline overwritten values are separately recorded as known `expected_defect` observations; current must preserve them. The initial final write is always a required precondition.
 - Additional actual compiled writes must persist a rejected `Main_Camera_Status="-1"`, and must propagate `SQLiteException` when the synthetic target table is deliberately renamed. Baseline forced-active status and swallowed write errors are known `expected_defect` observations; current must meet both requirements.
 - Small, separately isolated PO initialization fixtures use required quantity2 and MES pools of1 or3 codes. They cover missing-MES failure then populated retry, corrupt-old-DB failure then repaired retry, preservation of valid nonempty rows/activation data, and repeated insufficient-pool rejection. These are initialization regressions, separate from the200000-code performance fixtures. Baseline retry/false-ready behavior is recorded as known defects; current must fail closed and populate enough codes before success.
@@ -48,3 +48,26 @@ Optional arguments: `-Iterations 1..1000` (default 1000 per direct lookup scenar
 - These checks measure real local SQLite storage paths, not optical camera acquisition, TCP transport, UI behavior, complete camera ingress scheduling, or PLC hardware. There is no asserted latency SLA. The separate camera-pipeline harness owns those simulated ingress-to-pre-PLC measurements.
 
 The sandbox is retained for review. Remove only a verified synthetic artifact directory manually when no longer needed; this runner does not recursively delete data.
+
+## Bổ sung rà soát ngày 30/11/2026
+
+Các fixture mới chỉ được soạn ở phòng PO; CEO giữ slot để build và chạy. Chưa có kết quả thực thi cho source mới chỉ từ tài liệu này.
+
+- Refill kiểm cả nội dung khi MES đổi bộ mã nhưng giữ nguyên tổng số lượng. Mã đủ điều kiện phải được thêm; các dòng đã lưu và dữ liệu activation giữ nguyên.
+- Nhóm current-only kiểm phục hồi bốn DB phụ có file SQLite nhưng chưa có schema; chạy initializer lần nữa phải giữ nguyên record đã ghi. `-ExpectBaseline` không gọi nhóm này.
+- Private compiled `Create_POLogDatabases` được gọi bằng reflection sau redirect POLog vào sandbox và kiểm IL từ chối literal đường dẫn tuyệt đối. Không gọi constructor hoặc Globals thật. Nhóm này chỉ chạy binary hiện tại đã sửa; không gọi method cũ có hardcoded directory.
+- Fixture workflow trong `workflow/` thực thi nguyên bodies quyết định của PPOInfo/FMain với fake UI, DAO và transport. Đây là kiểm thử quyết định nghiệp vụ, không phải WinForms GUI thật hoặc I/O phần cứng.
+
+Runner tự suy ra dependencies từ thư mục chứa AppBinary nếu không truyền riêng; artifacts mặc định ở thư mục `<tên-repo>-coordination/artifacts` cùng parent repo. Khi chạy audit nên truyền `-ArtifactRoot` riêng vào hồ sơ hiện hành cùng label mới. Ví dụ trên máy hiện tại (chỉ CEO chạy sau khi chốt source):
+
+```powershell
+.\tests\integration\run-storage.ps1 -Label nt-new-po-current -AppBinary 'C:\Users\THUC\source\repos\ErfanMNM\MASANSolution\MASAN-SERIALIZATION\bin\x64\Release\MASAN-SERIALIZATION.exe' -SourceCheckpoint '<HEAD + source SHA256 đã build>' -BuildSlotGrant '<CEO HELD slot>' -ArtifactRoot 'C:\Users\THUC\source\repos\ErfanMNM\MASANSolution-coordination\nt-new-audit-20261130\artifacts' -Iterations 100 -BulkIterations 10 -Warmup 2
+```
+
+Chỉ mô phỏng trên máy này. Nhịp đầu vào hiện tại là khoảng 100 ms/sản phẩm (10 sản phẩm/giây, 600 sản phẩm/phút), thay yêu cầu 90 sản phẩm/phút trước đó; khoảng cách này không phải SLA latency. Workflow suite không thay thế phép đo paced Main/Sub tới PLC send-return do phòng Camera sở hữu.
+
+## Delta sau lần chạy storage-current-01
+
+Lần đầu ghi 80 kiểm tra đạt, 2 lỗi (exit 1), giữ nguyên tại artifacts của CEO. Một lỗi là assertion contention gắn nhãn sai phase; lỗi còn lại là harness truyền SQL string có quote/newline vào `Path.IsPathRooted`. Không coi lần đó là suite đạt. Fixture đã được sửa nhưng chỉ có kết quả mới sau CEO rerun vào thư mục mới.
+
+Guard POLog hiện decode IL theo opcode/operand boundaries, không dò byte `0x72` ở mọi offset. Nó chỉ lấy operand `InlineString`, kiểm rooted slash/UNC/drive bằng ký tự, không gọi Path API với SQL bất kỳ; opcode/operand không hiểu hoặc bị cắt phải từ chối gọi initializer. Vẫn kiểm trước mọi lời gọi compiled POLog method và không chạy binary baseline có path literal ngoài sandbox.

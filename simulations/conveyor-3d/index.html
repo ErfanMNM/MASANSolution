@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#101821">
+  <title>Mô phỏng dây chuyền 3D · MASAN</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+  <script type="importmap">{"imports":{"three":"./vendor/three.module.js","three/addons/":"./vendor/"}}</script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="./" aria-label="Trang mô phỏng"><span class="brand-mark">M<span>◈</span></span><span>MASAN<span class="brand-sub">PHÒNG MÔ PHỎNG</span></span></a>
+    <div class="top-divider"></div><span class="breadcrumb">Sản xuất <span>/</span> Dây chuyền 3D</span>
+    <span class="local-chip"><i></i> Mô hình cục bộ</span>
+  </header>
+  <main>
+    <section class="heading">
+      <div><p class="eyebrow">HỆ THỐNG KIỂM SOÁT & ĐÓNG THÙNG</p><h1>Một dòng chảy. Mọi điểm kiểm soát.</h1><p class="intro">Theo dõi từng chai qua camera chính, camera phụ và PLC đến hai làn đóng thùng.</p></div>
+      <div class="session-info"><span>Thời gian mô phỏng</span><strong id="sim-time">00:00.0</strong><span id="run-status" class="status stopped">Đang tạm dừng</span></div>
+    </section>
+    <section class="metrics" aria-label="Bộ đếm dây chuyền">
+      <article class="metric"><span>Đã cấp vào</span><strong id="produced">0</strong><small>chai</small></article>
+      <article class="metric"><span>Camera chính đạt</span><strong id="main-pass">0</strong><small>mã hợp lệ, không trùng</small></article>
+      <article class="metric"><span>Camera phụ đạt</span><strong id="sub-pass">0</strong><small>xác nhận sản phẩm</small></article>
+      <article class="metric red"><span>Đã loại</span><strong id="rejects">0</strong><small>chai tại khay loại</small></article>
+      <article class="metric green"><span>Thùng hoàn tất</span><strong id="cartons">0</strong><small>24 chai / thùng</small></article>
+      <article class="metric amber"><span>Chờ ACK PLC</span><strong id="pending">0</strong><small>đang xử lý + xếp hàng</small></article>
+    </section>
+    <div class="workspace">
+      <section class="scene-card" aria-label="Mô hình băng tải 3D">
+        <div class="scene-header"><div><span class="live-dot"></span><h2>Toàn cảnh dây chuyền</h2><span class="tag">3D</span></div><div class="view-controls" aria-label="Góc nhìn"><button class="view active" data-view="overview" aria-pressed="true">Toàn cảnh</button><button class="view" data-view="top" aria-pressed="false">Từ trên</button><button class="view" data-view="plc" aria-pressed="false">Cận PLC</button></div></div>
+        <div id="viewport"><div id="loading">Đang dựng mô hình 3D…</div><div class="scene-caption"><span class="coordinate">DÂY CHUYỀN 01</span><span id="scene-state">Sẵn sàng cấp sản phẩm</span></div><div class="orbit-hint">Kéo để xoay · Cuộn để thu phóng</div><div class="scene-legend"><span><i class="swatch normal"></i> Chưa kiểm tra</span><span><i class="swatch pass"></i> Đạt</span><span><i class="swatch fail"></i> Loại</span></div><div id="backlog-banner" hidden>PLC đang trễ · Sản phẩm hết hạn sẽ được loại an toàn</div></div>
+        <div class="lane-summary"><div class="lane"><div><span class="lane-letter">A</span><span>Làn đóng thùng A</span><strong><span id="lane-a">0</span><em>/ 24 chai</em></strong></div><div class="progress"><i id="progress-a"></i></div><small><span id="cartons-a">0</span> thùng hoàn tất</small></div><div class="lane"><div><span class="lane-letter b">B</span><span>Làn đóng thùng B</span><strong><span id="lane-b">0</span><em>/ 24 chai</em></strong></div><div class="progress b"><i id="progress-b"></i></div><small><span id="cartons-b">0</span> thùng hoàn tất</small></div></div>
+        <div class="scene-footer"><span>Mô hình minh họa, không thay thế kiểm thử hệ thống sản xuất hoặc thiết bị thật.</span><span id="render-status">Three.js r170</span></div>
+      </section>
+      <aside class="control-panel">
+        <div class="panel-heading"><h2>Điều khiển mô phỏng</h2><span class="number">01</span></div>
+        <div class="run-controls"><button id="toggle-run" class="primary"><span>▶</span> Chạy mô phỏng</button><button id="reset" class="icon-button" aria-label="Đặt lại mô phỏng" title="Đặt lại toàn bộ mô phỏng">↺</button></div>
+        <div class="field"><label for="interval">Khoảng cách cấp chai <output id="interval-value">100 ms</output></label><input id="interval" type="range" min="50" max="500" step="10" value="100"><div class="field-hint"><span>50 ms</span><strong id="throughput">600 chai / phút</strong><span>500 ms</span></div></div>
+        <div class="field inline-field"><label for="speed">Tốc độ mô phỏng</label><select id="speed"><option value="0.25">0,25×</option><option value="0.5">0,5×</option><option value="1" selected>1× · Thời gian thực</option><option value="2">2×</option><option value="4">4×</option></select></div>
+        <div class="separator"></div>
+        <div class="section-title"><h3>Phản hồi PLC</h3><span class="deadline">Hạn ACK 100 ms</span></div>
+        <div class="field"><label for="latency">Độ trễ xử lý <output id="latency-value">30 ms</output></label><input id="latency" type="range" min="0" max="500" step="10" value="30"><div class="field-hint"><span>0 ms</span><span>500 ms</span></div></div>
+        <p id="plc-note" class="plc-note">PLC đáp ứng trong hạn. Hàng đợi được xử lý lần lượt.</p>
+        <div class="plc-stats"><div><strong id="late">0</strong><span>chai quá hạn</span></div><div><strong id="inflight">0</strong><span>chai trên tuyến</span></div></div>
+        <div class="separator"></div>
+        <div class="section-title"><h3>Chèn lỗi có kiểm soát</h3><span class="tiny">Chai kế tiếp</span></div>
+        <div class="fault-buttons"><button data-fault="mainFail"><span>⊘</span> Lỗi camera chính</button><button data-fault="duplicate"><span>≋</span> Mã trùng</button><button data-fault="plcFail"><span>⌁</span> Mất ACK PLC</button></div>
+        <div id="fault-queue" class="fault-queue" aria-live="polite">Chưa có lỗi được lên lịch</div>
+      </aside>
+    </div>
+    <section class="event-panel"><div class="event-heading"><h2>Nhật ký dòng chảy</h2><span>Thời gian trong mô phỏng</span><span class="fifo-label">FIFO · Xử lý theo thứ tự</span></div><ol id="events" aria-live="polite"></ol></section>
+    <footer class="page-footer"><span>Camera chính → Camera phụ → PLC → Phân loại → Đóng thùng</span><span>Quy tắc cố định · 24 chai / thùng · Hai làn luân phiên</span></footer>
+  </main>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

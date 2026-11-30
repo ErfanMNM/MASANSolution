@@ -33,7 +33,11 @@ test('SQLite pool regressions in disposable storage', async t => {
             connection.get = originalGet;
             pool.releaseConnection(connection);
             for (const conn of held) pool.releaseConnection(conn);
-            for (const method of ['get', 'all', 'run']) await assert.rejects(pool[method](null));
+            for (const method of ['get', 'all', 'run']) {
+                for (const sql of [null, undefined, '', '   ', {}, []]) {
+                    await assert.rejects(pool[method](sql), /SQL/);
+                }
+            }
             assert.equal(pool.busyConnections.size, 0);
             assert.equal((await pool.get('SELECT 1 AS value')).value, 1);
         });

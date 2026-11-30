@@ -151,6 +151,67 @@ parts.append(body("QR-MASAN-01/Views/FStatistics.cs","private void btnReloadPLC_
 parts.append("} }")
 
 parts.append("}")
+parts.append("""
+namespace InfraFixtures {
+using System; using System.Data; using System.Data.SQLite; using System.Collections.Generic;
+using System.IO; using System.Linq; using System.Reflection; using Newtonsoft.Json; using Newtonsoft.Json.Linq;
+internal class TextControl { public string Text = "", SelectedText = ""; public bool Enabled = true; public object SelectedItem; public List<object> Items = new List<object>(); }
+internal class User { public string Username = "sa"; }
+internal class ProductionSnapshot { public int totalCount, carton_Packing_Count; }
+internal static class Globals { public static User CurrentUser = new User(); public static readonly object PoTransitionLock = new object(); public static e_Production_State Production_State; public static ProductionSnapshot ProductionData = new ProductionSnapshot(); }
+internal static class Globals_Database { public static bool HasPendingWork; }
+internal class AppConfigs {
+ public static AppConfigs Current = new AppConfigs(); public int cartonPack { get; set; } = 24; public bool PLC_Duo_Mode { get; set; }
+ public int Saves, Resets; public Action BeforeSave, BeforeReset;
+ private int guarded;
+ public int RejectGuarded = int.MinValue; public Action BeforeSetterError;
+ public int Guarded { get { return guarded; } set { if (value == RejectGuarded) { BeforeSetterError?.Invoke(); throw new InvalidOperationException("fixture setter failure"); } guarded = value; } }
+ public void Save() { BeforeSave?.Invoke(); Saves++; }
+ public string DestinationPath; public Action<string> Serialize;
+ public void SaveChecked() { if (DestinationPath == null) Save(); else SaveCheckedToFile(DestinationPath, Serialize); }
+ public void SetDefault() { BeforeReset?.Invoke(); Resets++; cartonPack = 24; PLC_Duo_Mode = false; }
+""")
+parts.append(body("MASAN-SERIALIZATION/Configs/IniConfigs.cs", "internal static void SaveCheckedToFile("))
+parts.append("""
+}
+internal class SettingsFixture {
+ public TextControl btnReset = new TextControl(), btnSave = new TextControl();
+ private Dictionary<string, TextControl> _configControls = new Dictionary<string, TextControl>();
+ private Dictionary<string, PropertyInfo> _configProperties = new Dictionary<string, PropertyInfo>();
+ public int Errors, Successes, Asks; public bool Answer = true;
+ public void ShowErrorTip(string text) { Errors++; } public void ShowSuccessTip(string text) { Successes++; }
+ public bool ShowAskDialog(string text) { Asks++; return Answer; } private void LoadCurrentConfig() { }
+ private object GetControlValue(TextControl control, Type type) { return Convert.ChangeType(control.Text, type); }
+ public void SetPack(int pack) { _configControls["cartonPack"] = new TextControl { Text = pack.ToString() }; _configProperties["cartonPack"] = typeof(AppConfigs).GetProperty("cartonPack"); }
+ public void SetDuo(bool duo) { _configControls["PLC_Duo_Mode"] = new TextControl { Text = duo.ToString() }; _configProperties["PLC_Duo_Mode"] = typeof(AppConfigs).GetProperty("PLC_Duo_Mode"); }
+ public void SetGuarded(int value) { _configControls["Guarded"] = new TextControl { Text = value.ToString() }; _configProperties["Guarded"] = typeof(AppConfigs).GetProperty("Guarded"); }
+ public void Save() { btnSave_Click(null, EventArgs.Empty); } public void Reset() { btnReset_Click(null, EventArgs.Empty); }
+ public void Permissions() { UpdateConfigPermissions(); }
+""")
+for signature in ["private void btnSave_Click(", "private void btnReset_Click(", "private bool CanEditConfig()", "private void UpdateConfigPermissions()", "private bool TryApplyConfigChange(", "private static void ApplyConfigTransaction("]:
+    parts.append(body("MASAN-SERIALIZATION/Views/Settings/PSettings.cs", signature))
+parts.append("}")
+parts.append(body("MASAN-SERIALIZATION/Production/ProductionHelper.cs", "public enum e_Production_State"))
+parts.append("""
+internal class Entertext : IDisposable {
+ public static string NextName = "RearRecipe"; public string TileText, TextValue;
+ public event EventHandler EnterClicked; public void ShowDialog() { TextValue = NextName; EnterClicked?.Invoke(this, EventArgs.Empty); } public void Dispose() { }
+}
+internal class RecipeFixture {
+ public string SelectRecipeName = "FrontRecipe", SelectRecipeName_CS = "RearRecipe";
+ public string log_FilePath = "PLC_RECIPEs/log.rlplc", log_FilePath_CS = "PLC_RECIPEs_CS/log.rlplc", defaultFilePath_CS = "PLC_RECIPEs_CS/Default.rplc";
+ public PLC_Parameter defaultConfig_CS = new PLC_Parameter { DelayCamera = "1000", DelayReject = "2000", RejectStreng = "20" };
+ public PLC_Parameter defaultConfig = new PLC_Parameter { DelayCamera = "1000", DelayReject = "2000", RejectStreng = "20" }, PLC_Parameter_On_PC = new PLC_Parameter();
+ public PLC_Parameter PLC_Parameter_On_PC_CS = new PLC_Parameter();
+ public PLC2_Parameter PLC2_Parameter_On_PC_Lane1 = new PLC2_Parameter(), PLC2_Parameter_On_PC_Lane2 = new PLC2_Parameter();
+ public TextControl ipRecipe_CS = new TextControl(), ipDelayTriger_CS = new TextControl(), ipDelayReject_CS = new TextControl(), ipRejectStreng_CS = new TextControl(); public bool isLoading;
+ public TextControl ipRecipe = new TextControl();
+ public void InvokeIfRequired(Action action) { action(); } public void ShowErrorDialog(string text) { throw new Exception(text); } public void ShowSuccessDialog(string text) { }
+ public void NewRecipe() { btnNewCS_Click(null, EventArgs.Empty); } public void SelectRecipe(string name) { ipRecipe_CS.SelectedText = name; ipRecipe_CS_SelectedIndexChanged(null, EventArgs.Empty); } public void DeleteFront() { btnDelete_Click(null, EventArgs.Empty); }
+""")
+for signature in ["public class PLC_Parameter", "public class PLC2_Parameter", "public void CreateLogTable(", "public void AddLogRecipe(", "public void AddLogRecipe_CS(", "public void CreateDefaultRecipeTable_CS()", "public void Check_Recipe_CS(", "private void LoadCameraSubRecipe(", "private void btnNewCS_Click(", "private void ipRecipe_CS_SelectedIndexChanged(", "private void btnDelete_Click("]:
+    parts.append(body("MASAN-SERIALIZATION/Views/Settings/PLCSetting.cs", signature))
+parts.append("} }")
 OUTPUT.parent.mkdir(parents=True, exist_ok=True)
 parts.append("namespace TestApp { using System.ComponentModel; using System.Net; using System.Net.Sockets; using System.Text; using System.Threading; using System.Threading.Tasks;")
 parts.append(body("TestApp/CameraSimulatorForm.cs", "public class CameraInstance"))

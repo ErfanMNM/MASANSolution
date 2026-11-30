@@ -8,6 +8,7 @@ using System.Data.SQLite;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Reflection.Emit;
 using System.Runtime.Serialization;
 using System.Text;
 
@@ -67,8 +68,122 @@ namespace StorageIntegration
                 var insufficientRetry = productionOrder.Check_Database_File(insufficient.Order, "2");
                 RecordKnownBaselineInvariant("po-init.insufficient-pool.retry-not-ready", !insufficientRetry.issucess,
                     insufficientRetry.message + "; UniqueCodes count=" + RowCount(insufficient.Database));
+
+                if (!expectBaseline)
+                {
+                var interrupted = CreateInitializationFixture(sandbox, "interrupted-aux", "8930000000105");
+                WriteMesCodes(interrupted, 3);
+                var auxiliaries = new Dictionary<string, string>
+                {
+                    { "Record_", "Records" }, { "Record_CameraSub_", "Records_CameraSub" },
+                    { "Send_AWS_Record_", "Records" }, { "Recive_AWS_Record_", "Records" }
+                };
+                foreach (var pair in auxiliaries)
+                    using (var connection = Open(Path.Combine(interrupted.BasePath, pair.Key + interrupted.Order + ".db")))
+                        Execute(connection, "CREATE TABLE InterruptedMarker (Value TEXT);");
+                var recovered = productionOrder.Check_Database_File(interrupted.Order, "2");
+                Assert("po-init.interrupted-aux.ready", recovered.issucess, recovered.message);
+                foreach (var pair in auxiliaries)
+                {
+                    using (var connection = Open(Path.Combine(interrupted.BasePath, pair.Key + interrupted.Order + ".db")))
+                    using (var query = new SQLiteCommand("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=@name;", connection))
+                    {
+                        query.Parameters.AddWithValue("@name", pair.Value);
+                        RecordKnownBaselineInvariant("po-init.interrupted-aux." + pair.Key + ".schema-recovered",
+                            Convert.ToInt32(query.ExecuteScalar()) == 1, "File tồn tại trước khởi tạo phải được tạo bù schema.");
+                    }
+                }
+                var recordPath = Path.Combine(interrupted.BasePath, "Record_" + interrupted.Order + ".db");
+                using (var connection = Open(recordPath))
+                    Execute(connection, "INSERT INTO Records (Code) VALUES ('SYNTHETIC_PRESERVED_RECORD');");
+                var retry = productionOrder.Check_Database_File(interrupted.Order, "2");
+                using (var connection = Open(recordPath))
+                using (var count = new SQLiteCommand("SELECT COUNT(*) FROM Records WHERE Code='SYNTHETIC_PRESERVED_RECORD';", connection))
+                    Assert("po-init.interrupted-aux.retry-preserves-record", retry.issucess && Convert.ToInt32(count.ExecuteScalar()) == 1,
+                        "Khởi tạo lại phải giữ nguyên bản ghi sản xuất đã có.");
+
+                var logPath = Path.Combine(sandbox, "po-log-recovery", "nested", "POLog.db");
+                typeof(ProductionOrder).GetField("POLog_dbPath", BindingFlags.NonPublic | BindingFlags.Static).SetValue(null, logPath);
+                var createLog = typeof(ProductionOrder).GetMethod("Create_POLogDatabases", BindingFlags.NonPublic | BindingFlags.Static);
+                // Không gọi bản binary cũ có literal đường dẫn ngoài sandbox.
+                Assert("po-init.literal-guard.sql-is-not-path", !IsRootedPathLiteral("\r\nCREATE TABLE \"PO\" (ID INTEGER);"),
+                    "SQL có quote/newline không được truyền vào Path.IsPathRooted.");
+                Assert("po-init.literal-guard.rejects-roots",
+                    new[] { @"C:\SYNTHETIC\POLog.db", @"\\SYNTHETIC\share", "/SYNTHETIC/POLog.db", "C:relative" }.All(IsRootedPathLiteral),
+                    "Guard vẫn từ chối drive, UNC, rooted slash và drive-relative trước khi gọi initializer.");
+                foreach (string literal in ReadMethodStringLiterals(createLog))
+                {
+                    if (IsRootedPathLiteral(literal))
+                        throw new InvalidOperationException("POLog initializer còn literal đường dẫn tuyệt đối; từ chối gọi trước mọi filesystem mutation.");
+                }
+                createLog.Invoke(null, null);
+                Assert("po-init.po-log.correct-parent", File.Exists(logPath), "Chỉ khởi tạo POLog ở đường dẫn sandbox đã redirect; không gọi constructor.");
+                using (var connection = Open(logPath)) Execute(connection, "DROP TABLE PO;");
+                createLog.Invoke(null, null);
+                using (var connection = Open(logPath))
+                using (var count = new SQLiteCommand("SELECT COUNT(*) FROM PO;", connection))
+                    Assert("po-init.po-log.retry-schema", Convert.ToInt32(count.ExecuteScalar()) == 0, "POLog có file nhưng thiếu schema phải phục hồi được.");
+                }
             }
             finally { Environment.CurrentDirectory = previousDirectory; }
+        }
+
+        private static bool IsRootedPathLiteral(string literal)
+        {
+            // Không đưa literal SQL bất kỳ qua API kiểm tra ký tự đường dẫn của .NET Framework.
+            return !string.IsNullOrEmpty(literal) && (literal[0] == '\\' || literal[0] == '/' ||
+                (literal.Length >= 2 && char.IsLetter(literal[0]) && literal[1] == ':'));
+        }
+
+        private static IEnumerable<string> ReadMethodStringLiterals(MethodInfo method)
+        {
+            if (method == null || method.GetMethodBody() == null)
+                throw new InvalidOperationException("POLog initializer thiếu method body; từ chối gọi.");
+            var opcodes = typeof(OpCodes).GetFields(BindingFlags.Public | BindingFlags.Static)
+                .Where(field => field.FieldType == typeof(OpCode)).Select(field => (OpCode)field.GetValue(null))
+                .GroupBy(opcode => opcode.Value).ToDictionary(group => group.Key, group => group.First());
+            var il = method.GetMethodBody().GetILAsByteArray();
+            for (int offset = 0; offset < il.Length;)
+            {
+                short value = il[offset++];
+                if (value == 0xfe)
+                {
+                    if (offset >= il.Length) throw new InvalidOperationException("IL prefix bị cắt; từ chối gọi initializer.");
+                    value = unchecked((short)(0xfe00 | il[offset++]));
+                }
+                OpCode opcode;
+                if (!opcodes.TryGetValue(value, out opcode)) throw new InvalidOperationException("IL opcode không hợp lệ; từ chối gọi initializer.");
+                int size;
+                switch (opcode.OperandType)
+                {
+                    case OperandType.InlineNone: size = 0; break;
+                    case OperandType.ShortInlineBrTarget:
+                    case OperandType.ShortInlineI:
+                    case OperandType.ShortInlineVar: size = 1; break;
+                    case OperandType.InlineVar: size = 2; break;
+                    case OperandType.InlineI8:
+                    case OperandType.InlineR: size = 8; break;
+                    case OperandType.InlineBrTarget:
+                    case OperandType.InlineField:
+                    case OperandType.InlineI:
+                    case OperandType.InlineMethod:
+                    case OperandType.InlineSig:
+                    case OperandType.InlineString:
+                    case OperandType.InlineTok:
+                    case OperandType.InlineType:
+                    case OperandType.ShortInlineR: size = 4; break;
+                    case OperandType.InlineSwitch:
+                        if (offset + 4 > il.Length) throw new InvalidOperationException("IL switch bị cắt.");
+                        int count = BitConverter.ToInt32(il, offset);
+                        if (count < 0) throw new InvalidOperationException("IL switch count không hợp lệ.");
+                        size = checked(4 + 4 * count); break;
+                    default: throw new InvalidOperationException("IL operand chưa được hỗ trợ; từ chối gọi initializer.");
+                }
+                if (size > il.Length - offset) throw new InvalidOperationException("IL operand bị cắt; từ chối gọi initializer.");
+                if (opcode.OperandType == OperandType.InlineString)
+                    yield return method.Module.ResolveString(BitConverter.ToInt32(il, offset));
+                offset += size;
+            }
         }
 
         private static void ConfigureSyntheticAppConfig()

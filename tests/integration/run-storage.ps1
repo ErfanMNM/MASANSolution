@@ -4,8 +4,8 @@ param(
     [Parameter(Mandatory = $true)][string]$AppBinary,
     [Parameter(Mandatory = $true)][string]$SourceCheckpoint,
     [Parameter(Mandatory = $true)][string]$BuildSlotGrant,
-    [string]$AppDependencyDirectory = 'D:\DuAn\MASANSolution\MASAN-SERIALIZATION\bin\x64\Release',
-    [string]$ArtifactRoot = 'D:\DuAn\MASANSolution-coordination\review-perf-20261127\artifacts',
+    [string]$AppDependencyDirectory,
+    [string]$ArtifactRoot,
     [ValidateRange(1, 1000)][int]$Iterations = 1000,
     [ValidateRange(1, 1000)][int]$BulkIterations = 50,
     [ValidateRange(0, 20)][int]$Warmup = 5,
@@ -20,6 +20,8 @@ Set-StrictMode -Version Latest
 if ([string]::IsNullOrWhiteSpace($BuildSlotGrant)) { throw 'An explicit CEO build-slot grant is required.' }
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 $app = (Resolve-Path -LiteralPath $AppBinary).Path
+if (-not $AppDependencyDirectory) { $AppDependencyDirectory = Split-Path -Parent $app }
+if (-not $ArtifactRoot) { $ArtifactRoot = Join-Path (Split-Path -Parent $repo) ((Split-Path -Leaf $repo) + '-coordination\artifacts') }
 $dependencies = (Resolve-Path -LiteralPath $AppDependencyDirectory).Path
 $root = [IO.Path]::GetFullPath($ArtifactRoot)
 $output = Join-Path $root "storage-$Label"

@@ -18,6 +18,21 @@ namespace StorageIntegration
 
         private static void PORefillRegressions(string sandbox)
         {
+            var sameSize = CreateRefillFixture(sandbox, "refill-same-size", "8930000000204");
+            if (sameSize != null)
+            {
+                WriteMesCodes(sameSize, new[] { RefillEligibleB, RefillEligibleC });
+                var before = InitializationRows(sameSize.Database);
+                var result = Refill(sameSize);
+                var after = InitializationRows(sameSize.Database);
+                RecordKnownBaselineInvariant("po-refill.same-size-new-codes-added",
+                    result.issuccess && result.count == 2 && ContainsCode(sameSize.Database, RefillEligibleB) &&
+                    ContainsCode(sameSize.Database, RefillEligibleC) && after.Length == before.Length + 2,
+                    result.message + "; MES đổi bộ mã nhưng giữ nguyên tổng số lượng.");
+                Assert("po-refill.same-size-existing-rows-preserved", before.All(row => after.Contains(row)),
+                    "Refill không xóa hoặc sửa dữ liệu cũ khi MES đổi bộ mã.");
+            }
+
             // Use the real compiled initializer and refill methods. Paths/cache were
             // redirected by POInitializationRegressions; no application constructor runs.
             var exclusion = CreateRefillFixture(sandbox, "refill-exclusion", "8930000000201");

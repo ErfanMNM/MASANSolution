@@ -20,6 +20,7 @@
     <Reference Include="itextsharp"><HintPath>..\..\packages\iTextSharp.5.5.13.4\lib\net461\itextsharp.dll</HintPath></Reference>
     <Reference Include="BouncyCastle.Cryptography"><HintPath>..\..\packages\BouncyCastle.Cryptography.2.6.1\lib\net461\BouncyCastle.Cryptography.dll</HintPath></Reference>
     <Compile Include="Round2Tests.cs"/>
+    <Compile Include="InfraTests.cs"/>
     <Compile Include="Round2Transport.cs"/>
     <Compile Include="Round2Native.cs"/>
     <Compile Include="Round2Simulator.cs"/>
@@ -30,6 +31,7 @@
     <Compile Include="..\..\TestApp\TCPCOMBridge.cs"><Link>Production\TCPCOMBridge.cs</Link></Compile>
 
     <Compile Include="..\..\QR-MASAN-01\Mid\POService.cs"><Link>Production\POService.cs</Link></Compile>
+    <Compile Include="..\..\MASAN-SERIALIZATION\Helpers\DatabaseHelper.cs"><Link>Production\DatabaseHelper.cs</Link></Compile>
     <Compile Include="..\..\QR-MASAN-01\Mid\MainClass.cs"><Link>Production\MainClass.cs</Link></Compile>
     <Compile Include="..\..\QR-MASAN-01\Report\ReportClass.cs"><Link>Production\ReportClass.cs</Link></Compile>
     <Compile Include="..\..\SpT\DecodeEncode\Hash.cs"><Link>Production\Hash.cs</Link></Compile>

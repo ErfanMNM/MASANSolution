@@ -4,6 +4,7 @@ using MASAN_SERIALIZATION.Configs;
 using MASAN_SERIALIZATION.Diaglogs;
 using MASAN_SERIALIZATION.Utils;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using Sunny.UI;
 using System;
 using System.Collections.Generic;
@@ -527,7 +528,7 @@ namespace MASAN_SERIALIZATION.Views.Settings
                     ipRecipe.SelectedItem = SelectRecipeName;
                     PLC_Parameter_On_PC.DelayCamera = defaultConfig.DelayCamera;
                     PLC_Parameter_On_PC.DelayReject = defaultConfig.DelayReject;
-                    PLC_Parameter_On_PC.RejectStreng = defaultConfig.DelayReject;
+                    PLC_Parameter_On_PC.RejectStreng = defaultConfig.RejectStreng;
                     AddLogRecipe(SelectRecipeName, "N/A", "DELETE", Globals.CurrentUser.Username);
                     this.ShowSuccessDialog($"Đã xóa Recipe: {SelectRecipeName}");
                 }
@@ -554,8 +555,8 @@ namespace MASAN_SERIALIZATION.Views.Settings
             File.WriteAllText(defaultFilePath_CS, json);
             SelectRecipeName_CS = "Default";
             string RecipeValue = $"{defaultConfig_CS.DelayCamera},{defaultConfig_CS.DelayReject},{defaultConfig_CS.RejectStreng}";
-            AddLogRecipe("Default", RecipeValue, "CREATE", "Operator");
-            AddLogRecipe("Default", RecipeValue, "SELECT", "Operator");
+            AddLogRecipe_CS("Default", RecipeValue, "CREATE", "Operator");
+            AddLogRecipe_CS("Default", RecipeValue, "SELECT", "Operator");
             PLC_Parameter_On_PC_CS = defaultConfig_CS;
         }
 
@@ -602,7 +603,7 @@ namespace MASAN_SERIALIZATION.Views.Settings
                 else
                 {
                     string jsonContent = File.ReadAllText($"PLC_RECIPEs_CS/{SelectRecipeName_CS}.rplc");
-                    PLC_Parameter_On_PC_CS = JsonConvert.DeserializeObject<PLC_Parameter>(jsonContent);
+                    LoadCameraSubRecipe(jsonContent);
                 }
             }
             this.InvokeIfRequired(() =>
@@ -611,6 +612,30 @@ namespace MASAN_SERIALIZATION.Views.Settings
                 ipDelayReject_CS.Text = PLC_Parameter_On_PC_CS.DelayReject;
                 ipRejectStreng_CS.Text = PLC_Parameter_On_PC_CS.RejectStreng;
             });
+        }
+
+        private void LoadCameraSubRecipe(string json)
+        {
+            var document = JObject.Parse(json);
+            if (document["Lane1"] != null || document["Lane2"] != null)
+            {
+                var lane1 = document["Lane1"]?.ToObject<PLC2_Parameter>();
+                var lane2 = document["Lane2"]?.ToObject<PLC2_Parameter>();
+                if (lane1 == null || lane2 == null)
+                    throw new InvalidDataException("Recipe PLC đôi phải có đủ Lane1 và Lane2.");
+                PLC2_Parameter_On_PC_Lane1 = lane1;
+                PLC2_Parameter_On_PC_Lane2 = lane2;
+                PLC_Parameter_On_PC_CS = new PLC_Parameter
+                {
+                    DelayCamera = lane1.DelayCamera,
+                    DelayReject = lane1.DelayReject,
+                    RejectStreng = "0"
+                };
+            }
+            else
+            {
+                PLC_Parameter_On_PC_CS = document.ToObject<PLC_Parameter>();
+            }
         }
 
         public void GetParameterFromPLC_CS()
@@ -822,11 +847,11 @@ namespace MASAN_SERIALIZATION.Views.Settings
                     };
                     string json = JsonConvert.SerializeObject(newRecipe, Formatting.Indented);
                     File.WriteAllText($"PLC_RECIPEs_CS/{enterText.TextValue}.rplc", json);
-                    AddLogRecipe(enterText.TextValue, $"{newRecipe.DelayCamera},{newRecipe.DelayReject},{newRecipe.RejectStreng}", "CREATE", Globals.CurrentUser.Username);
-                    AddLogRecipe(enterText.TextValue, $"{newRecipe.DelayCamera},{newRecipe.DelayReject},{newRecipe.RejectStreng}", "SELECT", Globals.CurrentUser.Username);
+                    AddLogRecipe_CS(enterText.TextValue, $"{newRecipe.DelayCamera},{newRecipe.DelayReject},{newRecipe.RejectStreng}", "CREATE", Globals.CurrentUser.Username);
+                    AddLogRecipe_CS(enterText.TextValue, $"{newRecipe.DelayCamera},{newRecipe.DelayReject},{newRecipe.RejectStreng}", "SELECT", Globals.CurrentUser.Username);
                     ipRecipe_CS.Items.Add(enterText.TextValue);
                     SelectRecipeName_CS = enterText.TextValue;
-                    ipRecipe_CS.SelectedItem = SelectRecipeName;
+                    ipRecipe_CS.SelectedItem = SelectRecipeName_CS;
                     this.ShowSuccessDialog($"Đã tạo Recipe mới: {enterText.TextValue}");
                 };
                 enterText.ShowDialog();
@@ -839,10 +864,10 @@ namespace MASAN_SERIALIZATION.Views.Settings
             {
                 SelectRecipeName_CS = ipRecipe_CS.SelectedText;
                 string jsonContent = File.ReadAllText($"PLC_RECIPEs_CS/{SelectRecipeName_CS}.rplc");
-                PLC_Parameter az = JsonConvert.DeserializeObject<PLC_Parameter>(jsonContent);
-                ipDelayTriger_CS.Text = az.DelayCamera;
-                ipDelayReject_CS.Text = az.DelayReject;
-                ipRejectStreng_CS.Text = az.RejectStreng;
+                LoadCameraSubRecipe(jsonContent);
+                ipDelayTriger_CS.Text = PLC_Parameter_On_PC_CS.DelayCamera;
+                ipDelayReject_CS.Text = PLC_Parameter_On_PC_CS.DelayReject;
+                ipRejectStreng_CS.Text = PLC_Parameter_On_PC_CS.RejectStreng;
             }
             if (isLoading)
                 return;

@@ -526,12 +526,10 @@ namespace MASAN_SERIALIZATION.Views.Dashboards
 
                         PostCameraConsole($"{DateTime.Now:HH:mm:ss}: ⚠ MÃ TRÙNG TRONG CÙNG PO (BỎ ĐÁ MAIN, CHO QUA CS): {_data}");
 
+                        bool duplicateSent = SendMainDecision("1");
                         Send_Result_Content_CMain(e_Production_Status.Duplicate, _data);
-                        Enqueue_Product_To_Record(_data, e_Production_Status.Duplicate, false, _produtionCodeData.Activate_Datetime, _produtionCodeData.Production_Datetime, orderNo: orderNo);
+                        Enqueue_Product_To_Record(_data, e_Production_Status.Duplicate, duplicateSent, _produtionCodeData.Activate_Datetime, _produtionCodeData.Production_Datetime, orderNo: orderNo);
                         Enqueue_Product_To_SQLite(_data, _produtionCodeData, true, orderNo: orderNo);
-
-                        // Có thể chủ động gửi tín hiệu "1" để đảm bảo không bị đá tại vị trí camera main.
-                        SendMainDecision("1");
 
                         return;
                     }
@@ -658,65 +656,46 @@ namespace MASAN_SERIALIZATION.Views.Dashboards
                 ProductionCartonData cartonData = new ProductionCartonData();
                 int cache_CartonID = Globals.ProductionData.counter.cartonID;
                 int cache_CartonCount = Globals.ProductionData.counter.carton_Packing_Count;
+                int cartonPack = AppConfigs.Current.cartonPack;
+
+                void RejectCarton(string warning)
+                {
+                    Globals.Production_State = e_Production_State.Pause;
+                    Globals.Canhbao = warning;
+                    PostCameraConsole(warning);
+                    bool duo = AppConfigs.Current.PLC_Duo_Mode;
+                    bool sent = SendCameraSubToPLC(request,
+                        duo ? PLCAddress.Get("PLC2_Reject_DM_C1") : PLCAddress.Get("PLC_Reject_DM_C1"), "0", duo);
+                    Enqueue_Product_To_Record(_data, e_Production_Status.Error, sent,
+                        DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff +0700"), Globals.ProductionData.productionDate, false, orderNo: request.OrderNo);
+                    Send_Result_Content_CSub(e_Production_Status.Error, _data, request);
+                }
+
+                if (cartonPack <= 0 || cache_CartonCount < 0 || cache_CartonCount > cartonPack)
+                {
+                    RejectCarton("#Cấu hình hoặc số lượng thùng không hợp lệ");
+                    return;
+                }
 
                 //kiểm tra xem thùng đang đóng đã kích hoạt chưa, nếu chưa dừng băng tải
-                if (Globals_Database.Dictionary_ProductionCarton_Data.TryGetValue(Globals.ProductionData.counter.cartonID, out ProductionCartonData _produtionCartonData1))
+                if (!Globals_Database.Dictionary_ProductionCarton_Data.TryGetValue(cache_CartonID, out ProductionCartonData _produtionCartonData1) ||
+                    _produtionCartonData1 == null || _produtionCartonData1.orderNo != request.OrderNo ||
+                    string.IsNullOrWhiteSpace(_produtionCartonData1.cartonCode) || _produtionCartonData1.cartonCode == "0")
                 {
-                    if (_produtionCartonData1.cartonCode == "0")
-                    {
-                        //nếu thùng hiện tại đã có mã thì không cần xử lý tiếp
-                        bool stp = false; // Gửi dữ liệu loại sản phẩm đến PLC
-                        if (AppConfigs.Current.PLC_Duo_Mode)
-                        {
-                            stp = SendCameraSubToPLC(request, PLCAddress.Get("PLC2_Reject_DM_C1"), "0", true);
-                        }
-                        else
-                        {
-                            stp = SendCameraSubToPLC(request, PLCAddress.Get("PLC_Reject_DM_C1"), "0", false);
-                        }
-                        //SendCameraSubToPLC(request, PLCAddress.Get("PLC_Reject_DM_C1"), "0", false); // Gửi dữ liệu loại sản phẩm đến PLC
-                        Enqueue_Product_To_Record(_data, e_Production_Status.Error, stp, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff +0700"), Globals.ProductionData.productionDate, false, orderNo: request.OrderNo);
-                        Send_Result_Content_CSub(e_Production_Status.Error, _data, request);
-
-                        this.InvokeIfRequired(() =>
-                        {
-                            ipConsole.Items.Add($"{DateTime.Now:HH:mm:ss}: AAA Mã thùng hiện tại chưa có, không xử lý tiếp.");
-                            ipConsole.SelectedIndex = ipConsole.Items.Count - 1;
-                            //this.ShowErrorNotifier("PC 012 Chưa có mã thùng, không xử lý tiếp.", false, 10000);
-                            Globals.Canhbao = "#Thùng đang chạy chưa có mã";
-                        });
-                        //Quăng về ready
-                        Globals.Production_State = e_Production_State.Pause;
-                        return;
-                    }
+                    RejectCarton("#Thùng đang chạy chưa có mã hoặc sai PO");
+                    return;
                 }
 
                 //kiểm tra xem có quá số lượng trong thùng không
-                if (Globals.ProductionData.counter.carton_Packing_Count > AppConfigs.Current.cartonPack)
+                if (cache_CartonCount == cartonPack)
                 {
                     //kiểm tra thùng mới có mã chưa, nếu chưa có thì dừng line
-                    if (Globals_Database.Dictionary_ProductionCarton_Data.TryGetValue(Globals.ProductionData.counter.cartonID + 1, out cartonData))
+                    if (!Globals_Database.Dictionary_ProductionCarton_Data.TryGetValue(cache_CartonID + 1, out cartonData) ||
+                        cartonData == null || cartonData.orderNo != request.OrderNo ||
+                        string.IsNullOrWhiteSpace(cartonData.cartonCode) || cartonData.cartonCode == "0")
                     {
-                        if (cartonData.cartonCode == "0")
-                        {
-                            //chưa được quét mã bắt đầu => dừng line, 
-                            //Quăng về pause
-                            Globals.Production_State = e_Production_State.Pause;
-                            this.InvokeIfRequired(() =>
-                            {
-                                ipConsole.Items.Add($"{DateTime.Now:HH:mm:ss}: Chưa quét mã thùng, không xử lý tiếp.");
-                                Globals.Canhbao = "#Thùng đang xếp chưa có mã";
-                                ipConsole.SelectedIndex = ipConsole.Items.Count - 1;
-                                //this.ShowErrorNotifier("#02 Thùng chuẩn bị xếp chưa có mã!");
-                            });
-                            bool usePlc2 = AppConfigs.Current.PLC_Duo_Mode;
-                            bool rejectSent = SendCameraSubToPLC(request,
-                                usePlc2 ? PLCAddress.Get("PLC2_Reject_DM_C1") : PLCAddress.Get("PLC_Reject_DM_C1"), "0", usePlc2);
-                            Enqueue_Product_To_Record(_data, e_Production_Status.Error, rejectSent,
-                                DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff +0700"), Globals.ProductionData.productionDate, false, orderNo: request.OrderNo);
-                            Send_Result_Content_CSub(e_Production_Status.Error, _data, request);
-                            return; //nếu thùng chưa có mã thì không xử lý tiếp
-                        }
+                        RejectCarton("#Thùng đang xếp chưa có mã hoặc sai PO");
+                        return;
                     }
 
                     //kích hoạt thùng mới
@@ -732,7 +711,7 @@ namespace MASAN_SERIALIZATION.Views.Dashboards
                 //Đọc ID hiện tại dưới PLC
 
                 OperateResult<int[]> readID_Status = OMRON_PLC.plc.ReadInt32(PLCAddress.Get("PLC_CurrentID_DM_C2"), 2);
-                if(readID_Status.IsSuccess)
+                if(readID_Status != null && readID_Status.IsSuccess && readID_Status.Content != null && readID_Status.Content.Length >= 2)
                 {
                     Globals.CurrentPLCID = readID_Status.Content[0];
                     Globals.currentPLCStatus = readID_Status.Content[1];
@@ -742,8 +721,10 @@ namespace MASAN_SERIALIZATION.Views.Dashboards
                     Globals.currentPLCStatus = -2; //đọc PLC lỗi
                     Globals.CurrentPLCID = -2; //đọc PLC lỗi
 
-                    PostCameraConsole($"{DateTime.Now:HH:mm:ss}: LỖI ĐỌC PLC {readID_Status.ErrorCode.ToString()}");
+                    RejectCarton("#Không đọc được ID/status PLC, hủy phân làn");
+                    return;
                 }
+                int expectedPlcId = readID_Status.Content[0];
 
                 //phân làn
                 string sendCode = "0";
@@ -786,7 +767,7 @@ namespace MASAN_SERIALIZATION.Views.Dashboards
                             int currentID_Check = -1;
                             int currentStatus_Check = -1;
 
-                            if (readID_Check.IsSuccess)
+                            if (readID_Check != null && readID_Check.IsSuccess && readID_Check.Content != null && readID_Check.Content.Length >= 2)
                             {
                                 currentID_Check = readID_Check.Content[0];
                                 currentStatus_Check = readID_Check.Content[1];
@@ -794,16 +775,16 @@ namespace MASAN_SERIALIZATION.Views.Dashboards
                             }
                             else
                             {
-                                PostCameraConsole($"{DateTime.Now:HH:mm:ss}: LỖI NÈ {readID_Check.ErrorCode.ToString()}");
                                 isTimeout = true; //đặt timeout nếu đọc PLC lỗi
-
+                                break;
                             }
                             
 
-                            if (currentID_Check != Globals.CurrentPLCID)
+                            if (currentID_Check != expectedPlcId ||
+                                acknowledgmentTimer.ElapsedMilliseconds >= Math.Max(1, AppConfigs.Current.CameraSub_Timeout_Ms))
                             {
-                                //này là quá thời gian lần 2 nè, có thêm chai mới vào rồi.
-                                //Globals.Production_State = e_Production_State.Error;
+                                // ACK của chai khác hoặc tới sau hạn không xác nhận chai hiện tại.
+                                isTimeout = true;
                                 break;
                             }
 
@@ -859,13 +840,13 @@ namespace MASAN_SERIALIZATION.Views.Dashboards
                     Send_Result_Content_CSub(e_Production_Status.Pass, _data, request);
 
                     //kiểm tra thùng đã hết chưa, chuyển thùng mới từ đây
-                    if (Globals.ProductionData.counter.carton_Packing_Count == AppConfigs.Current.cartonPack)
+                    if (Globals.ProductionData.counter.carton_Packing_Count == cartonPack)
                     {
                         //kiểm tra thùng mới có mã chưa, nếu chưa có thì dừng line
-                        if (Globals_Database.Dictionary_ProductionCarton_Data.TryGetValue(Globals.ProductionData.counter.cartonID + 1, out cartonData))
+                        if (!Globals_Database.Dictionary_ProductionCarton_Data.TryGetValue(cache_CartonID + 1, out cartonData) ||
+                            cartonData == null || cartonData.orderNo != request.OrderNo ||
+                            string.IsNullOrWhiteSpace(cartonData.cartonCode) || cartonData.cartonCode == "0")
                         {
-                            if (cartonData.cartonCode == "0")
-                            {
                                 //chưa được quét mã bắt đầu => dừng line, 
                                 //Quăng về pause
                                 Globals.Production_State = e_Production_State.Pause;
@@ -877,7 +858,6 @@ namespace MASAN_SERIALIZATION.Views.Dashboards
                                     //this.ShowErrorNotifier("#02 Thùng chuẩn bị xếp chưa có mã!");
                                 });
                                 return; //nếu thùng chưa có mã thì không xử lý tiếp
-                            }
                         }
                         //kích hoạt thùng mới
                         Globals_Database.Dictionary_ProductionCarton_Data.TryGetValue(cache_CartonID, out ProductionCartonData cartonDataz);

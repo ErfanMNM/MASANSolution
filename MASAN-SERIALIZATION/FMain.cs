@@ -52,6 +52,10 @@ namespace MASAN_SERIALIZATION
         {
             Thread.Sleep(1000); // Delay to ensure all resources are loaded properly
             InitializeComponent();
+            FormClosing += (sender, args) =>
+            {
+                if (!TryPrepareApplicationClose()) args.Cancel = true;
+            };
             
             Globals.Log = new LogHelper<e_LogType>(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MASAN-SERIALIZATION", "Logs", "applog.tl"));
             Globals.Log.WriteLogAsync("System", e_LogType.Info, "Ứng dụng MASAN-SERIALIZATION đã được khởi động");
@@ -73,10 +77,60 @@ namespace MASAN_SERIALIZATION
 
         private void btnAppClose_Click(object sender, EventArgs e)
         {
-            WK_Main_Proccess.CancelAsync();
-            Globals.Log.WriteLogAsync("System", e_LogType.Info, "Ứng dụng MASAN-SERIALIZATION đã được đóng");
-            //Application.Exit();
+            if (!TryPrepareApplicationClose()) return;
             Environment.Exit(0);
+        }
+
+        private bool TryPrepareApplicationClose()
+        {
+            Production.e_Production_State previousState;
+            bool admitted;
+            lock (Globals.PoTransitionLock)
+            {
+                previousState = Globals.Production_State;
+                admitted = TryBeginApplicationClose();
+            }
+            if (!admitted)
+            {
+                this.ShowErrorDialog("Vui lòng dừng sản xuất và đợi xử lý, lưu dữ liệu hoàn tất trước khi đóng ứng dụng.");
+                return false;
+            }
+            try
+            {
+                Globals.Log.WriteLogAsync("System", e_LogType.Info, "Ứng dụng MASAN-SERIALIZATION đã được đóng");
+                // Hàng rào log đã nhận trước snapshot; không giữ khóa PO trong lúc chờ I/O.
+                LogFlushRegistry.FlushAll();
+                WK_Main_Proccess.CancelAsync();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                lock (Globals.PoTransitionLock)
+                {
+                    if (Globals.Production_State == Production.e_Production_State.NoSelectedPO)
+                        Globals.Production_State = previousState;
+                }
+                this.ShowErrorDialog($"Không thể lưu đầy đủ nhật ký trước khi đóng ứng dụng. Vui lòng thử lại: {ex.Message}");
+                return false;
+            }
+        }
+
+        private bool TryBeginApplicationClose()
+        {
+            lock (Globals.PoTransitionLock)
+            {
+                var state = Globals.Production_State;
+                if (Globals_Database.HasPendingWork ||
+                    (state != Production.e_Production_State.NoSelectedPO &&
+                     state != Production.e_Production_State.Ready &&
+                     state != Production.e_Production_State.Completed &&
+                     state != Production.e_Production_State.Editing &&
+                     state != Production.e_Production_State.Editting_ProductionDate)) return false;
+
+                // Cùng khóa với admission camera: không nhận thêm work sau phép kiểm tra.
+                Globals.Production_State = Production.e_Production_State.NoSelectedPO;
+                return true;
+            }
         }
 
         private void btnMini_Click(object sender, EventArgs e)

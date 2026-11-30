@@ -17,6 +17,7 @@ using SpT.Logs;
 internal static class Program
 {
     private enum ActionCode { Save }
+    private enum SecondaryAction { Close, Stop }
     private static int passed;
     private static readonly string Root = Path.Combine(Path.GetTempPath(), "masan-desktop-" + Guid.NewGuid().ToString("N"));
 
@@ -28,10 +29,13 @@ internal static class Program
             Run("audit roundtrip and graceful drain", AuditRoundTrip);
             Run("audit relative database path", AuditRelativePath);
             Run("audit event timestamps", AuditTimestamps);
+            Run("audit FlushAll barriers across enum loggers and remains open", AuditFlushRegistry);
+            Run("audit FlushAll completes after a row write falls back", AuditFlushFallback);
             Run("chart replacement metacharacters", ChartReplacement);
             Run("legacy three-loader millisecond reload", LegacyLoaders);
             Run("printer resume offset", PrinterResume);
             Round2Tests.Run(Root, Run);
+            InfraTests.Run(Root, Run);
             Run("SPMS1 TCP lifetime", () => TcpLifetime(false));
             Run("SpT TCP lifetime", () => TcpLifetime(true));
             Console.WriteLine("RESULT passed=" + passed + " failed=0");
@@ -93,6 +97,103 @@ internal static class Program
         var active = new QR_MASAN_01.ActiveLogs("fixture", timestamp, QR_MASAN_01.ActiveLogs.e_ActiveLogType.CONNECT, "test");
         var aws = new QR_MASAN_01.AWSLogs("fixture", timestamp, QR_MASAN_01.AWSLogs.e_AWSLogType.CONNECT, "test");
         Check(active.TimeUnix == timestamp && aws.TimeUnix == timestamp, "constructor lost timestamp");
+    }
+
+    private static int AuditRowCount(string path)
+    {
+        using (var connection = new SQLiteConnection(new SQLiteConnectionStringBuilder { DataSource = path, Version = 3 }.ConnectionString))
+        {
+            connection.Open();
+            using (var command = new SQLiteCommand("SELECT COUNT(*) FROM Logs", connection))
+                return Convert.ToInt32(command.ExecuteScalar());
+        }
+    }
+
+    private static void AuditFlushRegistry()
+    {
+        var primaryPath = Path.Combine(Root, "flush-primary.db");
+        var secondaryPath = Path.Combine(Root, "flush-secondary.db");
+        var primary = new LogHelper<ActionCode>(primaryPath);
+        var secondary = new LogHelper<SecondaryAction>(secondaryPath);
+        try
+        {
+            Parallel.For(0, 500, i => primary.WriteLogAsync("fixture", ActionCode.Save, "primary-" + i, Code: "P-" + i).GetAwaiter().GetResult());
+            Parallel.For(0, 75, i => secondary.WriteLogAsync("fixture", SecondaryAction.Close, "secondary-" + i, Code: "S-" + i).GetAwaiter().GetResult());
+            LogFlushRegistry.FlushAll();
+            Check(AuditRowCount(primaryPath) == 500 && AuditRowCount(secondaryPath) == 75, "FlushAll returned before multiple logger queues drained");
+
+            primary.WriteLogAsync("fixture", ActionCode.Save, "after-flush", Code: "P-LATE").GetAwaiter().GetResult();
+            LogFlushRegistry.FlushAll();
+            Check(AuditRowCount(primaryPath) == 501, "logger stopped accepting entries after FlushAll");
+
+            using (var connection = new SQLiteConnection(new SQLiteConnectionStringBuilder { DataSource = primaryPath, Version = 3 }.ConnectionString))
+            {
+                connection.Open();
+                using (var transaction = connection.BeginTransaction())
+                {
+                    using (var command = new SQLiteCommand("UPDATE Logs SET Description = Description WHERE Id = 1", connection, transaction)) command.ExecuteNonQuery();
+                    primary.WriteLogAsync("fixture", ActionCode.Save, "in-flight-before-barrier").GetAwaiter().GetResult();
+                    var queue = typeof(LogHelper<ActionCode>).GetField("_logQueue", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(primary);
+                    Until(() => (int)queue.GetType().GetProperty("Count").GetValue(queue) == 0, "audit worker did not dequeue blocked row");
+                    Task flush;
+                    using (var entered = new ManualResetEventSlim())
+                    {
+                        flush = Task.Run(() => { entered.Set(); LogFlushRegistry.FlushAll(); });
+                        try
+                        {
+                            Check(entered.Wait(3000), "FlushAll did not start");
+                            Until(() => (int)queue.GetType().GetProperty("Count").GetValue(queue) == 1, "FlushAll barrier was not queued behind the blocked row");
+                            Check(!flush.Wait(100), "FlushAll ignored an in-flight row when queue was empty");
+                        }
+                        finally { transaction.Commit(); }
+                    }
+                    Check(flush.Wait(5000), "flush did not finish after in-flight SQLite write was released");
+                }
+            }
+            Check(AuditRowCount(primaryPath) == 502, "in-flight row not visible after barrier");
+        }
+        finally
+        {
+            primary.Dispose();
+            secondary.Dispose();
+        }
+        primary.Dispose();
+        secondary.Dispose();
+    }
+
+    private static void AuditFlushFallback()
+    {
+        string path = Path.Combine(Root, "flush-fallback.db");
+        var logger = new LogHelper<ActionCode>(path);
+        try
+        {
+            using (var connection = new SQLiteConnection(new SQLiteConnectionStringBuilder { DataSource = path, Version = 3 }.ConnectionString))
+            {
+                connection.Open();
+                using (var command = new SQLiteCommand("CREATE TRIGGER reject_audit BEFORE INSERT ON Logs BEGIN SELECT RAISE(ABORT, 'fixture rejection'); END", connection))
+                    command.ExecuteNonQuery();
+            }
+
+            logger.WriteLogAsync("fixture", ActionCode.Save, "fallback-entry", Code: "FALLBACK").GetAwaiter().GetResult();
+            var flush = Task.Run(() => LogFlushRegistry.FlushAll());
+            Check(flush.Wait(5000), "FlushAll hung after a rejected insert");
+            if (flush.IsFaulted) throw flush.Exception;
+            string fallbackPath = Path.Combine(Root, "fallback_log.txt");
+            Check(File.Exists(fallbackPath) && File.ReadAllText(fallbackPath).Contains("FALLBACK"), "rejected audit row did not reach fallback log");
+
+            using (var connection = new SQLiteConnection(new SQLiteConnectionStringBuilder { DataSource = path, Version = 3 }.ConnectionString))
+            {
+                connection.Open();
+                using (var command = new SQLiteCommand("DROP TRIGGER reject_audit", connection)) command.ExecuteNonQuery();
+            }
+            logger.WriteLogAsync("fixture", ActionCode.Save, "after-error", Code: "RECOVERED").GetAwaiter().GetResult();
+            LogFlushRegistry.FlushAll();
+            Check(AuditRowCount(path) == 1, "audit worker did not continue after row failure");
+        }
+        finally
+        {
+            logger.Dispose();
+        }
     }
     private static void ChartReplacement()
     {

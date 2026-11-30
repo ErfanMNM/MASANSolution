@@ -3,6 +3,8 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -21,6 +23,27 @@ def segment(text, start, end):
     return text[a:b].rstrip()
 
 
+def method(text, signature):
+    if text.count(signature) != 1:
+        raise RuntimeError("Missing or ambiguous production method: " + signature)
+    # Chỉ bỏ nội dung literal/comment khi đếm ngoặc; giữ nguyên source được trích.
+    token = re.compile(r'//[^\n]*|/\*.*?\*/|@"(?:[^"]|"")*"|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', re.S)
+    clean = token.sub(lambda match: re.sub(r'[^\n]', ' ', match.group()), text)
+    start = text.index(signature)
+    opening = clean.find("{", start + len(signature))
+    if opening < 0:
+        raise RuntimeError("Missing production method body: " + signature)
+    depth = 0
+    for position in range(opening, len(clean)):
+        if clean[position] == "{":
+            depth += 1
+        elif clean[position] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start:position + 1]
+    raise RuntimeError("Unbalanced production method: " + signature)
+
+
 def generate(source, globals_source, destination, mode):
     text = source.read_text(encoding="utf-8-sig")
     methods = segment(text, "        private void HandScan02_Process(string s)", "        private void btnSend2_Click(object sender, EventArgs e)")
@@ -31,12 +54,17 @@ def generate(source, globals_source, destination, mode):
         raise RuntimeError("Current atomic helper missing or ambiguous")
     if mode == "before" and helper in methods:
         raise RuntimeError("Before fixture unexpectedly already contains atomic fix")
+    parser_signature = "private static bool TryParseCartonScan(string data, out string lane, out string code)"
+    if mode == "current":
+        parser_method = method(text, parser_signature)
+        if parser_signature not in methods:
+            methods += "\n" + parser_method
     globals_text = globals_source.read_text(encoding="utf-8-sig")
     snapshot = segment(globals_text, "        public static ProductionCartonData SnapshotCarton(ProductionCartonData value)", "        public static void EnqueueCartonActivation(")
     dto = segment(globals_text, "    public class ProductionCartonData", "    #endregion\n\n    #region Các couter lưu tạm")
     generated = "using System;\nusing System.Linq;\nnamespace CartonRegression\n{\npartial class CartonHarness\n{\n" + methods + "\n}\nstatic partial class Globals_Database\n{\n" + snapshot + "\n}\n" + dto + "\n}\n"
     destination.write_text(generated, encoding="utf-8")
-    return {"source": str(source), "sourceSHA256": sha(source), "globalsSource": str(globals_source), "globalsSHA256": sha(globals_source), "generatedSource": str(destination), "generatedSHA256": sha(destination), "methods": ["HandScan02_Process", "HandScan01_Process"] + (["TryAssignCartonCode"] if mode == "current" else []), "sharedExact": ["SnapshotCarton", "ProductionCartonData"], "boundaries": ["fake in-memory Globals/dictionary/queue", "fake log and synchronous UI dispatcher", "two-reader snapshot/barrier schedules an unprotected read race", "no application/DB/network/device"]}
+    return {"source": str(source), "sourceSHA256": sha(source), "globalsSource": str(globals_source), "globalsSHA256": sha(globals_source), "generatedSource": str(destination), "generatedSHA256": sha(destination), "methods": ["HandScan02_Process", "HandScan01_Process"] + (["TryAssignCartonCode", "TryParseCartonScan"] if mode == "current" else []), "sharedExact": ["SnapshotCarton", "ProductionCartonData"], "boundaries": ["fake in-memory Globals/dictionary/queue", "fake log and synchronous UI dispatcher", "two-reader snapshot/barrier schedules an unprotected read race", "production parser called directly; TCP stream reassembly and callback routing excluded", "no application/DB/network/device"]}
 
 
 def invoke(command, log, cwd):
@@ -49,11 +77,22 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--artifacts", required=True)
     parser.add_argument("--grant", required=True)
-    parser.add_argument("--before-source", required=True)
-    parser.add_argument("--msbuild", default=r"C:\Program Files\Microsoft Visual Studio\18\Enterprise\MSBuild\Current\Bin\MSBuild.exe")
+    parser.add_argument("--coordination", required=True)
+    parser.add_argument("--slot-owner", required=True)
+    parser.add_argument("--mode", choices=("current", "before", "both"), default="current")
+    parser.add_argument("--before-source")
+    parser.add_argument("--msbuild", default=shutil.which("msbuild"))
     args = parser.parse_args()
     if not args.grant.strip():
         raise RuntimeError("An actual CEO slot grant description is required")
+    slot = (Path(args.coordination).resolve() / "BUILD-SLOT.md").read_text(encoding="utf-8-sig")
+    owner = re.search(r"^Owner:[ \t]*([^\r\n]+)", slot, re.M)
+    if not args.slot_owner.strip() or not owner or owner.group(1).strip() != args.slot_owner.strip() or not re.search(r"^State:[ \t]*HELD[ \t]*\r?$", slot, re.M):
+        raise RuntimeError("BUILD-SLOT must be HELD by the exact supplied slot owner; obtain CEO grant first")
+    if args.mode != "current" and not args.before_source:
+        parser.error("--before-source is required for before/both mode")
+    if not args.msbuild:
+        parser.error("MSBuild was not found on PATH; supply the actual executable using --msbuild")
     here = Path(__file__).resolve().parent
     repo = here.parents[2]
     artifacts = Path(args.artifacts).resolve()
@@ -65,9 +104,14 @@ def main():
     source = repo / "MASAN-SERIALIZATION/Views/Dashboards/PCartonDashboard.cs"
     globals_source = repo / "MASAN-SERIALIZATION/Infrastructure/Globals.cs"
     source_before = sha(source)
-    result = {"startedUTC": datetime.now(timezone.utc).isoformat(), "grant": args.grant, "repo": str(repo), "project": str(here / "CartonAssignmentRegression.csproj"), "runs": []}
+    result = {"startedUTC": datetime.now(timezone.utc).isoformat(), "grant": args.grant, "slot": slot, "mode": args.mode, "repo": str(repo), "project": str(here / "CartonAssignmentRegression.csproj"), "runs": []}
     failed = False
-    for mode, selected in [("before", Path(args.before_source).resolve()), ("current", source)]:
+    selections = []
+    if args.mode in ("before", "both"):
+        selections.append(("before", Path(args.before_source).resolve()))
+    if args.mode in ("current", "both"):
+        selections.append(("current", source))
+    for mode, selected in selections:
         target = artifacts / mode
         target.mkdir()
         generated = target / "Production.Extracted.cs"

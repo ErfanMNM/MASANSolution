@@ -39,14 +39,14 @@ namespace CameraPipeline.QA
                     cpuCount = Environment.ProcessorCount, process64bit = Environment.Is64BitProcess,
                     stopwatchFrequency = Stopwatch.Frequency, commandLine = Environment.CommandLine,
                     mode = args[1], processId = Process.GetCurrentProcess().Id,
-                    boundaries = "Exact production callback/decision methods with test timing probes. Fake UI Invoke is serialized/delayed, console is count-only; file PO loaded into separate Main/Sub DTO instances. No actual WinForms render, TCP/camera optics, production DB or PLC transport. Real Task.Run/BackgroundWorker/ContinueWith scheduling. Cross-PO injected; this suite makes no real SQLite measurement. Persistence enqueue production code, no disk consumer."
+                    boundaries = "Exact production callback/decision and Send_To_PLC/Send_To_PLC_2 methods with observational entry/return probes. Only PLC driver ReadInt32/Write is fake with injected delay/results/exceptions. Send-return is host method completion, not ACK/hardware completion. Fake UI and cross-PO; no app initializer, TCP, real DB/device. Real Task.Run/BackgroundWorker/ContinueWith; production persistence enqueue without disk consumer."
                 });
                 fixture = Fixture.Create(Path.Combine(output, "fake-po"));
                 // Warm both dispatch paths on disjoint state; no warmup included in reports.
                 Warmup();
                 Classifications();
                 DuplicateRace();
-                if (!baseline) { PoFenceTruthTable(); OwnershipSnapshots(); StaleCallbackOwner(); }
+                if (!baseline) { PoFenceTruthTable(); OwnershipSnapshots(); StaleCallbackOwner(); SendReturnCoverage(); PlcReadAndAckFailures(); CartonBoundaries(); }
                 if (!smoke)
                 {
                 Bulk("steady-main", 1000, 1000, new BoundaryOptions(), false);
@@ -55,7 +55,9 @@ namespace CameraPipeline.QA
                 Bulk("slow-crosspo-main", 200, 1000, new BoundaryOptions { CrossPoDelayMs = 2 }, false);
                 Bulk("slow-read-sub", 200, 1000, new BoundaryOptions { PlcReadDelayMs = 5 }, true);
                 Bulk("slow-transport-sub", 200, 1000, new BoundaryOptions { PlcSendDelayMs = 5 }, true);
+                Bulk("slow-transport-main", 200, 1000, new BoundaryOptions { PlcSendDelayMs = 5 }, false);
                 BothCameras();
+                if (!baseline) PacedProduction600();
                 if (!baseline) Bulk("full-po-200000", Fixture.Population, 0, new BoundaryOptions(), false);
                 }
                 Json.Write(Path.Combine(output, "suite.json"), new {
@@ -190,7 +192,7 @@ namespace CameraPipeline.QA
             using (var m = new Measurement("po-stale-callback-owner"))
             using (var gate = new ManualResetEventSlim(false))
             {
-                var o = new BoundaryOptions { Coverage = "actual callbacks capture A; forced pointer swap to B behind test dispatch gate is defense-in-depth, not a permitted production PO transition" };
+                var o = new BoundaryOptions { PlcSendDelayMs = 4, Coverage = "actual callbacks capture A; forced pointer swap to B behind test dispatch gate is defense-in-depth, not a permitted production PO transition" };
                 var d = Reset(m, o); var errors = new List<string>();
                 Globals.ProductionData.orderNo = "QA_PO_A"; QaHooks.DispatchGate = gate;
                 Sample main = m.Admit(0, "Main", fixture.Codes[13], Stopwatch.GetTimestamp()); main.ExpectedHmiResults = 0; d.Feed(main);
@@ -237,6 +239,9 @@ namespace CameraPipeline.QA
         private static void Save(Measurement m, BoundaryOptions options, IEnumerable<string> errors, bool requirePrePlc = true)
         {
             var errorList = errors.ToList();
+            if (options.PlcSendDelayMs > 0 && m.Samples.Values.Any(x => x.PrePlc > 0 &&
+                (x.SendReturn == 0 || Measurement.Ms(x.SendReturn - x.PrePlc) < options.PlcSendDelayMs - .5)))
+                errorList.Add("Actual production send-return omitted injected synchronous Write delay");
             if (!m.Wait(1)) errorList.Add("Undrained at save");
             reports.Add(m.Save(output, options, errorList, requirePrePlc));
             bool failed = !m.Passed;
@@ -269,6 +274,14 @@ namespace CameraPipeline.QA
                 Check(Serial(m, d, id++, "Main", fixture.Codes[1]), "Duplicate", "0", errors);
                 o.DuplicateReject = false;
                 Check(Serial(m, d, id++, "Main", fixture.Codes[1]), "Duplicate", "1", errors);
+                if (!baseline && !Globals_Database.Insert_Product_To_Record_Queue.Last().PLCStatus)
+                    errors.Add("Duplicate bypass must record actual successful pass-through send");
+                o.SendSuccess = false;
+                var bypassFailed = Serial(m, d, id++, "Main", fixture.Codes[1]);
+                Check(bypassFailed, "Duplicate", "1", errors);
+                if (Globals_Database.Insert_Product_To_Record_Queue.Last().PLCStatus || bypassFailed.SendSucceeded != false)
+                    errors.Add("Duplicate bypass failed Write must record actual failure");
+                o.SendSuccess = true;
                 o.DuplicateReject = true;
                 Check(Serial(m, d, id++, "Sub", fixture.Codes[1]), "Pass", "1", errors); // carton0 even
                 Check(Serial(m, d, id++, "Sub", fixture.Codes[1]), "Duplicate", "0", errors);
@@ -334,6 +347,114 @@ namespace CameraPipeline.QA
                 Save(m, o, errors);
             }
         }
+        private static void SendReturnCoverage()
+        {
+            using (var m = new Measurement("send-return-main-sub-outcomes"))
+            {
+                var o = new BoundaryOptions { PlcSendDelayMs = 4 }; var d = Reset(m, o);
+                var errors = new List<string>(); int id = 0;
+                foreach (string camera in new[] { "Main", "Sub" })
+                {
+                    string code = fixture.Codes[camera == "Main" ? 61 : 62];
+                    if (camera == "Sub") Globals_Database.Dictionary_ProductionCode_Data[code].Main_Camera_Status = "1";
+                    Check(Serial(m, d, id++, camera, code), "Pass", "1", errors);
+                    Check(Serial(m, d, id++, camera, code), "Duplicate", "0", errors);
+                    Check(Serial(m, d, id++, camera, null), "Error", "0", errors);
+                    o.SendSuccess = false;
+                    var failed = Serial(m, d, id++, camera, "UNKNOWN");
+                    if (failed.SendSucceeded != false) errors.Add(camera + " failed Write returned success");
+                    o.SendSuccess = true; o.SendThrows = true;
+                    var thrown = Serial(m, d, id++, camera, "UNKNOWN");
+                    if (thrown.SendSucceeded != false || thrown.Error != null) errors.Add(camera + " production send catch did not return false");
+                    o.SendThrows = false;
+                }
+                using (var gate = new ManualResetEventSlim(false))
+                {
+                    QaHooks.DispatchGate = gate;
+                    Globals_Database.Dictionary_ProductionCode_Data[fixture.Codes[63]].Main_Camera_Status = "1";
+                    Feed(m, d, id++, "Sub", fixture.Codes[63]);
+                    try
+                    {
+                        var busy = Feed(m, d, id++, "Sub", fixture.Codes[64]);
+                        Check(busy, "Error", "0", errors);
+                        if (!busy.InlineResult || busy.SendReturnCount != 1) errors.Add("Busy Sub did not return from actual send inline");
+                    }
+                    finally { gate.Set(); }
+                    Drain(m, d); QaHooks.DispatchGate = null;
+                }
+                if (m.Samples.Values.Any(x => x.PrePlcCount != 1 || x.SendReturnCount != 1 || !x.SendSucceeded.HasValue))
+                    errors.Add("Main/Sub pass/duplicate/invalid/busy/failure must each have one actual send return");
+                Save(m, o, errors);
+            }
+        }
+        private static void PlcReadAndAckFailures()
+        {
+            foreach (bool duo in new[] { false, true })
+            foreach (var item in new[] {
+                new { Name = "initial-read-failure", O = new BoundaryOptions { ReadSuccess = false }, Value = "0" },
+                new { Name = "initial-read-short", O = new BoundaryOptions { ShortRead = true }, Value = "0" },
+                new { Name = "initial-read-null", O = new BoundaryOptions { NullRead = true }, Value = "0" },
+                new { Name = "ack-id-changed", O = new BoundaryOptions { TimeoutChecking = true, AckPlcId = 2 }, Value = "1" },
+                new { Name = "ack-read-failure", O = new BoundaryOptions { TimeoutChecking = true, AckReadSuccess = false }, Value = "1" },
+                new { Name = "ack-read-short", O = new BoundaryOptions { TimeoutChecking = true, AckShortRead = true }, Value = "1" },
+                new { Name = "ack-after-deadline", O = new BoundaryOptions { TimeoutChecking = true, PlcReadDelayMs = 5, AckTimeoutMs = 1 }, Value = "1" },
+                new { Name = "ack-status-timeout", O = new BoundaryOptions { TimeoutChecking = true, PlcStatus = 3 }, Value = "1" }
+            })
+            using (var m = new Measurement(item.Name + (duo ? "-duo" : "-single")))
+            {
+                var o = item.O; o.DuoMode = duo; var d = Reset(m, o); var errors = new List<string>();
+                string code = fixture.Codes[71]; Globals_Database.Dictionary_ProductionCode_Data[code].Main_Camera_Status = "1";
+                var s = Serial(m, d, 0, "Sub", code); Check(s, "Error", item.Value, errors);
+                string expectedAddress = duo ? "PLC2/PLC2_Reject_DM_C1" : "PLC_Reject_DM_C1";
+                if (s.PlcAddress != expectedAddress) errors.Add("Failure routed to wrong PLC");
+                if (Globals.ProductionData.counter.carton_Packing_Count != 0 ||
+                    Globals_Database.Dictionary_ProductionCode_CameraSub_Data[code].Sub_Camera_Status != "0" ||
+                    !Globals_Database.Update_Product_To_SQLite_Queue.IsEmpty || !Globals_Database.Activate_Carton.IsEmpty)
+                    errors.Add("Failed read/ACK accepted product or mutated carton/persistence");
+                Save(m, o, errors);
+            }
+        }
+        private static void CartonBoundaries()
+        {
+            foreach (string name in new[] { "missing", "empty", "whitespace", "unscanned", "wrong-owner", "invalid-pack", "overflow", "negative-count", "missing-next-full" })
+            using (var m = new Measurement("carton-" + name))
+            {
+                var o = new BoundaryOptions(); var d = Reset(m, o); var errors = new List<string>();
+                string code = fixture.Codes[81]; Globals_Database.Dictionary_ProductionCode_Data[code].Main_Camera_Status = "1";
+                if (name == "missing") Globals_Database.Dictionary_ProductionCarton_Data.Remove(0);
+                if (name == "empty") Globals_Database.Dictionary_ProductionCarton_Data[0].cartonCode = "";
+                if (name == "whitespace") Globals_Database.Dictionary_ProductionCarton_Data[0].cartonCode = "  ";
+                if (name == "unscanned") Globals_Database.Dictionary_ProductionCarton_Data[0].cartonCode = "0";
+                if (name == "wrong-owner") Globals_Database.Dictionary_ProductionCarton_Data[0].orderNo = "OTHER_PO";
+                if (name == "invalid-pack") o.CartonPack = 0;
+                if (name == "overflow") Globals.ProductionData.counter.carton_Packing_Count = o.CartonPack + 1;
+                if (name == "negative-count") Globals.ProductionData.counter.carton_Packing_Count = -1;
+                if (name == "missing-next-full") { Globals.ProductionData.counter.carton_Packing_Count = o.CartonPack; Globals_Database.Dictionary_ProductionCarton_Data.Remove(1); }
+                int countBefore = Globals.ProductionData.counter.carton_Packing_Count;
+                Check(Serial(m, d, 0, "Sub", code), "Error", "0", errors);
+                if (Globals.Production_State != e_Production_State.Pause || Globals.ProductionData.counter.carton_Packing_Count != countBefore ||
+                    !Globals_Database.Update_Product_To_SQLite_Queue.IsEmpty || !Globals_Database.Activate_Carton.IsEmpty)
+                    errors.Add("Invalid carton must Pause/reject without acceptance or activation");
+                Save(m, o, errors);
+            }
+            using (var m = new Measurement("carton-resume-after-full-paused"))
+            {
+                var o = new BoundaryOptions(); var d = Reset(m, o); var errors = new List<string>();
+                foreach (int i in new[] { 82, 83 }) Globals_Database.Dictionary_ProductionCode_Data[fixture.Codes[i]].Main_Camera_Status = "1";
+                Globals.ProductionData.counter.carton_Packing_Count = o.CartonPack - 1;
+                Globals_Database.Dictionary_ProductionCarton_Data[1].cartonCode = "0";
+                Check(Serial(m, d, 0, "Sub", fixture.Codes[82]), "Pass", "1", errors);
+                if (Globals.Production_State != e_Production_State.Pause || Globals.ProductionData.counter.carton_Packing_Count != o.CartonPack)
+                    errors.Add("Full carton missing next must pause at exact pack");
+                Globals_Database.Dictionary_ProductionCarton_Data[1].cartonCode = "QA_NEXT";
+                Globals.Production_State = e_Production_State.Running;
+                Check(Serial(m, d, 1, "Sub", fixture.Codes[83]), "Pass", "2", errors);
+                if (Globals.ProductionData.counter.cartonID != 1 || Globals.ProductionData.counter.carton_Packing_Count != 1 ||
+                    Globals_Database.Insert_Product_To_Record_CS_Queue.Last().cartonID != 1 || Globals_Database.Activate_Carton.Count != 1)
+                    errors.Add("Resume overfilled old carton or failed to activate/roll exactly once");
+                Save(m, o, errors);
+            }
+        }
         private static void Bulk(string name, int count, int rate, BoundaryOptions o, bool sub)
         {
             using (var m = new Measurement(name))
@@ -379,6 +500,65 @@ namespace CameraPipeline.QA
                 if (!m.Samples.Values.Any(x => x.Camera == "Sub" && x.Status == "Pass")) errors.Add("Two-camera workload has no successful Sub");
                 if (m.Samples.Values.Any(x => x.Camera == "Sub" && x.Worker > 0 && (x.Status != "Pass" || x.PlcValue == "0"))) errors.Add("Two-camera admitted Sub must Pass/lane");
                 if (!baseline && !m.Samples.Values.Where(x => x.Camera == "Main").OrderBy(x => x.PrePlc).Select(x => x.Id).SequenceEqual(Enumerable.Range(500, 500))) errors.Add("Two-camera single-producer Main order mismatch");
+                Save(m, o, errors);
+            }
+        }
+        private static void WaitUntil(long target)
+        {
+            while (Stopwatch.GetTimestamp() < target)
+            {
+                if (Measurement.Ms(target - Stopwatch.GetTimestamp()) > 2) Thread.Sleep(1);
+                else Thread.SpinWait(50);
+            }
+        }
+        private static void PacedProduction600()
+        {
+            using (var m = new Measurement("paced-100ms-600-products-per-minute"))
+            {
+                const int products = 600, transitMs = 100;
+                const double intervalMs = 60000d / products;
+                var o = new BoundaryOptions { CrossPoDelayMs = 2, PlcReadDelayMs = 2, PlcSendDelayMs = 2,
+                    Coverage = "600 products/60s at 100ms/product; same code Main then Sub after fixed 100ms synthetic transit; injected 2ms cross-PO/read/Write, no real hardware/storage" };
+                var d = Reset(m, o); var errors = new List<string>();
+                Globals.ProductionData.orderQty = products.ToString(CultureInfo.InvariantCulture);
+                long start = Stopwatch.GetTimestamp(); m.Started = start;
+                for (int i = 0; i < products; i++)
+                {
+                    long mainAt = start + (long)(i * intervalMs * Stopwatch.Frequency / 1000d);
+                    long subAt = mainAt + (long)(transitMs * Stopwatch.Frequency / 1000d);
+                    WaitUntil(mainAt); Feed(m, d, 2 * i, "Main", fixture.Codes[i], mainAt);
+                    // Không chờ worker Main; đây là thời gian di chuyển giả lập cố định.
+                    WaitUntil(subAt); Feed(m, d, 2 * i + 1, "Sub", fixture.Codes[i], subAt);
+                }
+                WaitUntil(start + 60L * Stopwatch.Frequency);
+                Drain(m, d);
+                var samples = m.Samples.Values.ToArray();
+                if (samples.Length != products * 2 || samples.Any(x => x.Status != "Pass" || x.SendSucceeded != true || x.RecordCount != 1 || x.PrePlcCount != 1 || x.SendReturnCount != 1))
+                    errors.Add("Paced same-code Main/Sub lost, duplicated, rejected or failed a product");
+                if (Globals.ProductionData.counter.passCount != products || Globals.productionData_Cs.counter.passCount != products ||
+                    Globals.ProductionData.counter.cartonID != products / o.CartonPack ||
+                    Globals.ProductionData.counter.carton_Packing_Count != products % o.CartonPack || Globals_Database.Activate_Carton.Count != products / o.CartonPack)
+                    errors.Add("Paced workflow did not conserve products/carton transitions");
+                var cadence = samples.GroupBy(x => x.Camera).ToDictionary(x => x.Key, x => new {
+                    offered = x.Count(), pass = x.Count(s => s.Status == "Pass"), busy = x.Count(s => s.InlineResult && s.Status == "Error"),
+                    missing = x.Count(s => s.Terminal == 0 || s.SendReturnCount != 1 || s.RecordCount != 1),
+                    duplicate = x.Count(s => s.Status == "Duplicate" || s.PrePlcCount > 1 || s.ResultCount > 1 || s.RecordCount > 1),
+                    error = x.Count(s => s.Status != "Pass"),
+                    failedSend = x.Count(s => s.SendSucceeded == false),
+                    ingressToSendReturnOver100Ms = x.Count(s => s.SendReturn > 0 && Measurement.Ms(s.SendReturn - s.Ingress) > intervalMs),
+                    sendReturnsPastNextScheduledProduct = x.Count(s => s.SendReturn == 0 || Measurement.Ms(s.SendReturn - s.Scheduled) > intervalMs)
+                });
+                bool keptPace = errors.Count == 0 && samples.All(s => s.SendReturn > 0 && Measurement.Ms(s.SendReturn - s.Scheduled) <= intervalMs);
+                Directory.CreateDirectory(Path.Combine(output, m.Name));
+                Json.Write(Path.Combine(output, m.Name, "cadence.json"), new {
+                    products, requestedProductsPerMinute = 600, observationWindowSeconds = 60, intervalMs, syntheticTransitMs = transitMs,
+                    peakOutstanding = m.PeakOutstanding, sampledProductionPendingMax = m.SampledProductionPendingMax,
+                    fakeCrossPoDelayMs = o.CrossPoDelayMs, fakeReadDelayMs = o.PlcReadDelayMs, fakeWriteDelayMs = o.PlcSendDelayMs,
+                    byCamera = cadence, keptPaceObserved = keptPace,
+                    fullCartons = Globals_Database.Activate_Carton.Count, currentCarton = Globals.ProductionData.counter.cartonID,
+                    currentCartonProducts = Globals.ProductionData.counter.carton_Packing_Count,
+                    note = "Comparison to the next scheduled product is an observation of the requested cadence, not an agreed latency SLA. Percentiles are in summary.json. Fixed transit does not wait for Main completion; no physical camera/PLC/network/DB measurement."
+                });
                 Save(m, o, errors);
             }
         }

@@ -24,7 +24,9 @@ namespace CameraPipeline.QA
     {
         public int Id;
         public string Camera, Code, Status, PlcValue, PlcAddress, Error, RecordOwner, RecordStatus;
-        public long Scheduled, Ingress, Worker, ProcessStart, PrePlc, CallbackReturn, Terminal;
+        public long Scheduled, Ingress, Worker, ProcessStart, PrePlc, SendReturn, CallbackReturn, Terminal;
+        public bool? SendSucceeded;
+        public int SendReturnCount, ReadCount;
         public int PrePlcCount, ResultCount, WorkerCount;
         public int CallbackThread;
         public bool InlineResult;
@@ -41,6 +43,8 @@ namespace CameraPipeline.QA
         public long Started = Stopwatch.GetTimestamp(), Finished;
         public bool Passed { get; private set; }
         private int outstanding, peakOutstanding;
+        public int PeakOutstanding { get { return Volatile.Read(ref peakOutstanding); } }
+        public long SampledProductionPendingMax { get { return Interlocked.Read(ref sampledProductionPendingMax); } }
         private long peakWorkingSet, peakManaged;
         private long sampledProductionPendingMax;
         private volatile bool observeProduction;
@@ -88,6 +92,14 @@ namespace CameraPipeline.QA
             var s = Current.Value;
             if (s == null) { Failures.Enqueue("Processing has no event correlation"); return; }
             Interlocked.CompareExchange(ref s.ProcessStart, Stopwatch.GetTimestamp(), 0);
+        }
+        public void SendReturned(bool success)
+        {
+            var s = Current.Value;
+            if (s == null) { Failures.Enqueue("PLC send return has no event correlation"); return; }
+            s.SendSucceeded = success;
+            Interlocked.Increment(ref s.SendReturnCount);
+            Interlocked.CompareExchange(ref s.SendReturn, Stopwatch.GetTimestamp(), 0);
         }
         public void Result(string status)
         {
@@ -172,6 +184,8 @@ namespace CameraPipeline.QA
                 serializationWaitMs = Distribution(s.Where(x => x.ProcessStart > 0 && x.Worker > 0).Select(x => Ms(x.ProcessStart - x.Worker))),
                 processToPrePlcMs = Distribution(s.Where(x => x.ProcessStart > 0 && x.PrePlc > 0).Select(x => Ms(x.PrePlc - x.ProcessStart))),
                 ingressToPrePlcMs = Distribution(s.Where(x => x.PrePlc > 0).Select(x => Ms(x.PrePlc - x.Ingress))),
+                prePlcToSendReturnMs = Distribution(s.Where(x => x.SendReturn > 0).Select(x => Ms(x.SendReturn - x.PrePlc))),
+                ingressToSendReturnMs = Distribution(s.Where(x => x.SendReturn > 0).Select(x => Ms(x.SendReturn - x.Ingress))),
                 scheduledToPrePlcMs = Distribution(s.Where(x => x.PrePlc > 0).Select(x => Ms(x.PrePlc - x.Scheduled))),
                 ingressToTerminalMs = Distribution(s.Where(x => x.Terminal > 0).Select(x => Ms(x.Terminal - x.Ingress)))
             };
@@ -189,6 +203,10 @@ namespace CameraPipeline.QA
             var violations = assertionsArray.Concat(Failures).ToList();
             if (missing != 0) violations.Add("Missing terminal/result/prePLC events: " + missing);
             if (repeated != 0) violations.Add("Repeated result/prePLC/worker events: " + repeated);
+            if (samples.Any(x => x.PrePlcCount != x.SendReturnCount || (x.PrePlcCount > 0 && !x.SendSucceeded.HasValue)))
+                violations.Add("PLC send entry/return observations do not conserve events");
+            if (samples.Any(x => x.SendReturn > 0 && (x.SendReturn < x.PrePlc || x.Terminal < x.SendReturn)))
+                violations.Add("Nonmonotonic PLC send-return timestamps");
             if (samples.Any(x => x.Worker > 0 && x.Worker < x.Ingress || x.PrePlc > 0 && x.PrePlc < x.Ingress || x.Terminal > 0 && x.Terminal < x.PrePlc))
                 violations.Add("Nonmonotonic event timestamps");
             Passed = violations.Count == 0;
@@ -196,11 +214,11 @@ namespace CameraPipeline.QA
             Directory.CreateDirectory(path);
             using (var w = new StreamWriter(Path.Combine(path, "events.csv"), false, new UTF8Encoding(false)))
             {
-                w.WriteLine("id,camera,status,plcValue,plcAddress,scheduledTicks,ingressTicks,workerTicks,processStartTicks,prePlcTicks,callbackReturnTicks,terminalTicks,prePlcCount,resultCount,workerCount,recordCount,recordStatus,recordOwner,error");
+                w.WriteLine("id,camera,status,plcValue,plcAddress,scheduledTicks,ingressTicks,workerTicks,processStartTicks,prePlcTicks,callbackReturnTicks,terminalTicks,prePlcCount,resultCount,workerCount,recordCount,recordStatus,recordOwner,error,sendReturnTicks,sendReturnCount,sendSucceeded");
                 foreach (var x in samples)
                     w.WriteLine(string.Join(",", new[] { x.Id.ToString(), x.Camera, x.Status, x.PlcValue, x.PlcAddress,
                         x.Scheduled.ToString(), x.Ingress.ToString(), x.Worker.ToString(), x.ProcessStart.ToString(), x.PrePlc.ToString(),
-                        x.CallbackReturn.ToString(), x.Terminal.ToString(), x.PrePlcCount.ToString(), x.ResultCount.ToString(), x.WorkerCount.ToString(), x.RecordCount.ToString(), x.RecordStatus, Quote(x.RecordOwner), Quote(x.Error) }));
+                        x.CallbackReturn.ToString(), x.Terminal.ToString(), x.PrePlcCount.ToString(), x.ResultCount.ToString(), x.WorkerCount.ToString(), x.RecordCount.ToString(), x.RecordStatus, Quote(x.RecordOwner), Quote(x.Error), x.SendReturn.ToString(), x.SendReturnCount.ToString(), x.SendSucceeded.ToString() }));
             }
             long lastOffer = samples.Length == 0 ? Started : samples.Max(x => x.Ingress);
             long lastPre = samples.Where(x => x.PrePlc > 0).Select(x => x.PrePlc).DefaultIfEmpty(Started).Max();
@@ -208,6 +226,7 @@ namespace CameraPipeline.QA
                 scenario = Name, settings, passed = violations.Count == 0, failures = violations,
                 offered = samples.Length, callbackReturned = samples.Count(x => x.CallbackReturn > 0),
                 prePlc = samples.Count(x => x.PrePlc > 0), terminal = samples.Count(x => x.Terminal > 0),
+                sendReturned = samples.Count(x => x.SendReturn > 0), sendSucceeded = samples.Count(x => x.SendSucceeded == true), sendFailed = samples.Count(x => x.SendSucceeded == false),
                 recordEvents = samples.Sum(x => x.RecordCount), hmiResultEvents = samples.Sum(x => x.ResultCount),
                 missing, repeated, exceptions = samples.Count(x => x.Error != null),
                 offeredEventsPerSecond = samples.Length / Math.Max(.000001, Ms(lastOffer - Started) / 1000),
@@ -220,7 +239,7 @@ namespace CameraPipeline.QA
                 all = Timing(samples), byCamera = samples.GroupBy(x => x.Camera).ToDictionary(x => x.Key, x => Timing(x.ToArray())),
                 byOutcome = samples.GroupBy(x => x.Camera + "/" + (x.Status ?? "missing")).ToDictionary(x => x.Key, x => new { count = x.Count(), timing = Timing(x.ToArray()) }),
                 observedPrePlcArrivalInversions = samples.Where(x => x.PrePlc > 0).GroupBy(x => x.Camera).ToDictionary(x => x.Key, x => Inversions(x.OrderBy(y => y.PrePlc).Select(y => y.Ingress))),
-                note = "Outstanding is callback ingress to worker/busy-branch terminal. Production pending is sampled at callback return/100ms; persistence queue depths at 100ms/final drain and retained (no disk consumer). Baseline has no production pending counter, so that sampled field is unavailable/0. Scheduling wait is actual dispatch. No product latency SLA asserted."
+                note = "SendReturn observes the actual extracted Send_To_PLC/Send_To_PLC_2 return after a fake synchronous Write and production error handling; it is not PLC ACK or hardware completion. Outstanding is ingress to worker/busy terminal. Production pending sampled at callback return/100ms; retained persistence queues have no disk consumer. No product latency SLA asserted."
             };
             Json.Write(Path.Combine(path, "summary.json"), result);
             return result;

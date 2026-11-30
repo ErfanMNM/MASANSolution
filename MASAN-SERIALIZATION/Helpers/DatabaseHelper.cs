@@ -50,12 +50,16 @@ namespace MASAN_SERIALIZATION.Helpers
 
         public List<POInfo> GetAllPOInfo()
         {
+            return GetAllPOInfo(PODatabasePath);
+        }
+
+        internal List<POInfo> GetAllPOInfo(string folderPath)
+        {
             var poList = new List<POInfo>();
-            string folderPath = PODatabasePath;
 
             try
             {
-                if (!Directory.Exists(PODatabasePath))
+                if (!Directory.Exists(folderPath))
                 {
                     throw new DirectoryNotFoundException($"Folder not found: {folderPath}");
                 }
@@ -63,18 +67,20 @@ namespace MASAN_SERIALIZATION.Helpers
                 // Lấy tất cả file .json trong folder
                 foreach (var file in Directory.GetFiles(folderPath, "*.json"))
                 {
+                    if (Path.GetFileName(file).StartsWith("logs_", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
                     try
                     {
-                        string jsonContent = File.ReadAllText(file);
-                        var po = JsonConvert.DeserializeObject<POInfo>(jsonContent);
-                        if (po != null)
+                        var po = JsonConvert.DeserializeObject<POInfo>(File.ReadAllText(file));
+                        if (po != null && !string.IsNullOrEmpty(po.OrderNo))
                         {
                             poList.Add(po);
                         }
                     }
                     catch (Exception innerEx)
                     {
-                        throw new Exception($"Error parsing file {file}: {innerEx.Message}");
+                        throw new Exception($"Error parsing file {file}: {innerEx.Message}", innerEx);
                     }
                 }
             }
@@ -203,55 +209,27 @@ namespace MASAN_SERIALIZATION.Helpers
 
         public POInfo GetPOInfoByOrderNo(string orderNo)
         {
+            return GetPOInfoByOrderNo(orderNo, PODatabasePath);
+        }
+
+        internal POInfo GetPOInfoByOrderNo(string orderNo, string folderPath)
+        {
+            if (string.IsNullOrEmpty(orderNo)) return null;
+
             try
             {
-                if (!File.Exists(PODatabasePath))
+                foreach (var po in GetAllPOInfo(folderPath))
                 {
-                    throw new FileNotFoundException($"Database not found: {PODatabasePath}");
+                    if (string.Equals(po.OrderNo, orderNo, StringComparison.Ordinal))
+                        return po;
                 }
 
-                using (var connection = new SQLiteConnection($"Data Source={PODatabasePath};Version=3;"))
-                {
-                    connection.Open();
-                    string query = "SELECT * FROM POInfo WHERE orderNo = @orderNo";
-                    
-                    using (var command = new SQLiteCommand(query, connection))
-                    {
-                        command.Parameters.AddWithValue("@orderNo", orderNo);
-                        
-                        using (var reader = command.ExecuteReader())
-                        {
-                            if (reader.Read())
-                            {
-                                return new POInfo
-                                {
-                                    Id = Convert.ToInt32(reader["id"]),
-                                    OrderNo = reader["orderNo"]?.ToString(),
-                                    Site = reader["site"]?.ToString(),
-                                    Factory = reader["factory"]?.ToString(),
-                                    ProductionLine = reader["productionLine"]?.ToString(),
-                                    ProductionDate = reader["productionDate"]?.ToString(),
-                                    Shift = reader["shift"]?.ToString(),
-                                    OrderQty = reader["orderQty"] != DBNull.Value ? Convert.ToInt32(reader["orderQty"]) : 0,
-                                    LotNumber = reader["lotNumber"]?.ToString(),
-                                    ProductCode = reader["productCode"]?.ToString(),
-                                    ProductName = reader["productName"]?.ToString(),
-                                    GTIN = reader["GTIN"]?.ToString(),
-                                    CustomerOrderNo = reader["customerOrderNo"]?.ToString(),
-                                    Uom = reader["uom"]?.ToString(),
-                                    LastUpdated = reader["lastUpdated"]?.ToString()
-                                };
-                            }
-                        }
-                    }
-                }
+                return null;
             }
             catch (Exception ex)
             {
-                throw new Exception($"Error reading POInfo by OrderNo: {ex.Message}");
+                throw new Exception($"Error reading POInfo by OrderNo: {ex.Message}", ex);
             }
-
-            return null;
         }
     }
 }

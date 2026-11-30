@@ -400,11 +400,11 @@ app.post('/api/orders', async (req, res) => {
             }
         }
 
-        // Validate orderQty must be > 24
-        const orderQtyNum = parseInt(orderQty);
-        if (isNaN(orderQtyNum) || orderQtyNum <= 24) {
+        // Không cắt bỏ phần thập phân hoặc ký tự lỗi của số lượng PO.
+        const orderQtyNum = (typeof orderQty === 'number' || typeof orderQty === 'string') ? Number(orderQty) : NaN;
+        if (!Number.isSafeInteger(orderQtyNum) || orderQtyNum <= 24 || orderQtyNum > 2147483647) {
             return res.status(400).json({
-                message: `Trường 'orderQty' phải lớn hơn 24. Giá trị hiện tại: ${orderQty}`,
+                message: `Trường 'orderQty' phải là số nguyên từ 25 đến 2147483647. Giá trị hiện tại: ${orderQty}`,
                 at: new Date().toISOString()
             });
         }
@@ -443,7 +443,7 @@ app.post('/api/orders', async (req, res) => {
         const result = await requestQueue.addRequest(async () => {
             return await processOrderRequest({
                 orderNo, uniqueCode, blockNo, site, factory, productionLine,
-                productionDate, shift, orderQty, lotNumber,
+                productionDate, shift, orderQty: orderQtyNum, lotNumber,
                 productCode, productName, GTIN, customerOrderNo, uom
             });
         });

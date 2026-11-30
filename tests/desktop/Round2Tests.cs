@@ -12,6 +12,7 @@ using iTextSharp.text.pdf.parser;
 using Path = System.IO.Path;
 using Microsoft.VisualBasic.FileIO;
 using Newtonsoft.Json;
+using MASAN_SERIALIZATION.Helpers;
 
 // Metadata-only wrappers used solely by linked POService; no production settings/UI.
 namespace Sunny.UI { public sealed class UIComboBox { public object DataSource; public string DisplayMember, ValueMember; } }
@@ -34,6 +35,7 @@ internal static class Round2Tests
         run("R2 camera simulator isolated lifecycle CSV", () => Round2Simulator.Run(root));
         run("R2 recipe CS namespace", Recipe);
         run("R2 PO paths history AWS and transaction", PO);
+        run("R2 PO info lookup reads JSON storage", POInfoJsonLookup);
         run("R2 audit NULL shift and concurrent queues", Audit);
         run("R2 CSV roundtrip and atomic imports", CSV);
         run("R2 random capacity bounds", Random);
@@ -48,6 +50,34 @@ internal static class Round2Tests
     {
         var c = new SQLiteConnection(new SQLiteConnectionStringBuilder { DataSource = file, Version = 3 }.ConnectionString);
         c.Open(); return c;
+    }
+
+    private static void POInfoJsonLookup()
+    {
+        string folder = Path.Combine(root, "po-json-lookup");
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(folder, "other.json"), JsonConvert.SerializeObject(new DatabaseHelper.POInfo
+        {
+            OrderNo = "OTHER",
+            ProductName = "Other product"
+        }));
+        File.WriteAllText(Path.Combine(folder, "target.json"), JsonConvert.SerializeObject(new
+        {
+            orderNo = "PO-123",
+            productCode = "SKU-9",
+            productName = "Target product",
+            gtin = "000123"
+        }));
+        File.WriteAllText(Path.Combine(folder, "logs_2026-11-30.json"), "[{\"orderNo\":\"PO-123\"}]");
+        File.WriteAllText(Path.Combine(folder, "null.json"), "null");
+        File.WriteAllText(Path.Combine(folder, "metadata.json"), "{\"version\":1}");
+
+        var helper = new DatabaseHelper();
+        Check(helper.GetAllPOInfo(folder).Count == 2, "non-PO JSON files broke PO listing");
+        var actual = helper.GetPOInfoByOrderNo("PO-123", folder);
+        Check(actual != null && actual.OrderNo == "PO-123" && actual.ProductCode == "SKU-9"
+            && actual.ProductName == "Target product" && actual.GTIN == "000123", "JSON PO detail lookup mismatch");
+        Check(helper.GetPOInfoByOrderNo("MISSING", folder) == null, "missing JSON PO should return null");
     }
     private static void SQL(SQLiteConnection c, string text) { using (var cmd = new SQLiteCommand(text, c)) cmd.ExecuteNonQuery(); }
     private static object Scalar(string file, string text) { using (var c = Open(file)) using (var cmd = new SQLiteCommand(text, c)) return cmd.ExecuteScalar(); }

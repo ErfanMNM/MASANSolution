@@ -203,52 +203,96 @@ namespace StorageIntegration
         {
             const int targetHoldMilliseconds = 250;
             var oldDatabase = Path.Combine(fixture.BasePath, "OLD01.db");
+            var observation = new ContentionResult
+            {
+                Fixture = fixture.Name, Method = "CheckCodeActivatedInOtherPO",
+                TargetHoldMilliseconds = targetHoldMilliseconds
+            };
             using (var blocker = Open(oldDatabase))
             using (var started = new ManualResetEventSlim(false))
             {
                 // WAL permits concurrent readers; explicitly select DELETE journal mode for this contention probe.
-                Execute(blocker, "PRAGMA journal_mode=DELETE;");
+                using (var mode = new SQLiteCommand("PRAGMA journal_mode=DELETE;", blocker))
+                    observation.JournalMode = Convert.ToString(mode.ExecuteScalar());
+                Assert("exclusive-lock.preflight-delete-mode", string.Equals(observation.JournalMode, "delete", StringComparison.OrdinalIgnoreCase),
+                    "Journal mode thực tế=" + observation.JournalMode + "; blocker Pooling=False.");
+                AssertCheck("exclusive-lock.preflight-inactive", new ProductionOrder.GetDataPO().CheckCodeActivatedInOtherPO(Code(500), CurrentOrder), true, false);
                 Task<TResult> call = null;
                 var clock = new Stopwatch();
                 var holdClock = new Stopwatch();
-                var completedBeforeRelease = false;
+                long queryCompletedTicks = 0;
                 var transactionOpen = false;
                 try
                 {
                     Execute(blocker, "BEGIN EXCLUSIVE;");
                     transactionOpen = true;
                     holdClock.Start();
+                    observation.HoldStartedTicks = Stopwatch.GetTimestamp();
                     call = Task.Run(() =>
                     {
                         var reader = new ProductionOrder.GetDataPO();
                         clock.Start();
+                        observation.QueryStartedTicks = Stopwatch.GetTimestamp();
                         started.Set();
                         try { return reader.CheckCodeActivatedInOtherPO(Code(500), CurrentOrder); }
-                        finally { clock.Stop(); }
+                        finally
+                        {
+                            Interlocked.Exchange(ref queryCompletedTicks, Stopwatch.GetTimestamp());
+                            clock.Stop();
+                        }
                     });
                     if (!started.Wait(5000)) throw new TimeoutException("Contention worker did not start within 5 seconds.");
                     Thread.Sleep(targetHoldMilliseconds);
-                    completedBeforeRelease = call.IsCompleted;
                 }
                 finally
                 {
                     // Always release the synthetic exclusive lock, including when scheduling or waiting fails.
+                    observation.ReleaseStartedTicks = Stopwatch.GetTimestamp();
                     if (transactionOpen) Execute(blocker, "ROLLBACK;");
+                    observation.LockReleasedTicks = Stopwatch.GetTimestamp();
                     holdClock.Stop();
                 }
                 if (call == null) throw new InvalidOperationException("Contention worker was not created.");
                 if (!call.Wait(5000)) throw new TimeoutException("Actual storage call did not finish within 5 seconds after the lock was released.");
                 var result = call.Result;
-                Contention.Add(new ContentionResult
-                {
-                    Fixture = fixture.Name, Method = "CheckCodeActivatedInOtherPO", JournalMode = "DELETE",
-                    TargetHoldMilliseconds = targetHoldMilliseconds, ActualHoldMilliseconds = holdClock.Elapsed.TotalMilliseconds,
-                    QueryMilliseconds = clock.Elapsed.TotalMilliseconds, CompletedBeforeLockRelease = completedBeforeRelease,
-                    ActualSuccess = result.issuccess, Message = result.message
-                });
-                AssertCheck("exclusive-lock.inactive-after-release", result, true, false);
-                Console.WriteLine("exclusive-lock: hold={0:F3}ms query={1:F3}ms completedBeforeRelease={2}", holdClock.Elapsed.TotalMilliseconds, clock.Elapsed.TotalMilliseconds, completedBeforeRelease);
+                observation.QueryCompletedTicks = Interlocked.Read(ref queryCompletedTicks);
+                observation.CompletedBeforeLockRelease = observation.QueryCompletedTicks < observation.ReleaseStartedTicks;
+                observation.ActualHoldMilliseconds = holdClock.Elapsed.TotalMilliseconds;
+                observation.QueryMilliseconds = clock.Elapsed.TotalMilliseconds;
+                observation.ActualSuccess = result.issuccess;
+                observation.Message = result.message;
+                observation.FirstQueryPhase = observation.CompletedBeforeLockRelease ? "completed-while-lock-held" : "overlaps-release-or-later";
+                Contention.Add(observation);
+                bool lockFailure = !result.issuccess && result.data == null && result.message != null &&
+                    result.message.Contains("PH05403") && result.message.IndexOf("locked", StringComparison.OrdinalIgnoreCase) >= 0;
+                Assert("exclusive-lock.original-call-phase-contract",
+                    observation.CompletedBeforeLockRelease ? lockFailure : lockFailure || (result.issuccess && result.data == null),
+                    observation.FirstQueryPhase + "; " + result.message + "; không nhận success khi truy vấn đã kết thúc trước nhả khóa.");
+                if (result.data != null) result.data.Dispose();
             }
+
+            // Chỉ gọi sau ROLLBACK, worker hoàn tất và blocker đã dispose. Không clear pool để ép phục hồi.
+            var recoveryClock = Stopwatch.StartNew();
+            var recoveredCall = Task.Run(() => new ProductionOrder.GetDataPO().CheckCodeActivatedInOtherPO(Code(500), CurrentOrder));
+            if (!recoveredCall.Wait(5000)) throw new TimeoutException("Fresh inactive lookup did not finish within 5 seconds after blocker disposal.");
+            recoveryClock.Stop();
+            var recovered = recoveredCall.Result;
+            observation.FreshQueryMilliseconds = recoveryClock.Elapsed.TotalMilliseconds;
+            observation.FreshLookupSucceeded = recovered.issuccess && recovered.data == null;
+            AssertCheck("exclusive-lock.inactive-after-release", recovered, true, false);
+            Assert("exclusive-lock.fresh-inactive-no-row", recovered.data == null, "Lookup mới sau nhả khóa không được báo duplicate sai.");
+            if (recovered.data != null) recovered.data.Dispose();
+            var activeCall = Task.Run(() => new ProductionOrder.GetDataPO().CheckCodeActivatedInOtherPO(Code(0), CurrentOrder));
+            if (!activeCall.Wait(5000)) throw new TimeoutException("Fresh activated-code lookup did not finish within 5 seconds after blocker disposal.");
+            var active = activeCall.Result;
+            observation.FreshActiveRejected = !active.issuccess && active.data != null && active.data.Rows.Count == 1 &&
+                active.data.Rows[0]["Code"].ToString() == Code(0);
+            Assert("exclusive-lock.active-after-release", observation.FreshActiveRejected,
+                "Lookup mới vẫn phải nhận diện đúng mã đã kích hoạt ở sibling; " + active.message);
+            if (active.data != null) active.data.Dispose();
+            Console.WriteLine("exclusive-lock: hold={0:F3}ms query={1:F3}ms phase={2}; freshInactive={3}; freshActiveRejected={4}",
+                observation.ActualHoldMilliseconds, observation.QueryMilliseconds, observation.FirstQueryPhase,
+                observation.FreshLookupSucceeded, observation.FreshActiveRejected);
         }
 
         private static void StaleSnapshotRegression(Fixture fixture)
@@ -522,10 +566,11 @@ namespace StorageIntegration
         }
         private sealed class ContentionResult
         {
-            public string Fixture, Method, JournalMode, Message;
+            public string Fixture, Method, JournalMode, Message, FirstQueryPhase;
             public int TargetHoldMilliseconds;
-            public double ActualHoldMilliseconds, QueryMilliseconds;
-            public bool CompletedBeforeLockRelease, ActualSuccess;
+            public double ActualHoldMilliseconds, QueryMilliseconds, FreshQueryMilliseconds;
+            public long HoldStartedTicks, QueryStartedTicks, QueryCompletedTicks, ReleaseStartedTicks, LockReleasedTicks;
+            public bool CompletedBeforeLockRelease, ActualSuccess, FreshLookupSucceeded, FreshActiveRejected;
         }
         private sealed class RunReport
         {
