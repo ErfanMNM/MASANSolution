@@ -1,0 +1,5 @@
+<Project ToolsVersion="15.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+<PropertyGroup><OutputType>Exe</OutputType><AssemblyName>UpdateManifestClientRegression</AssemblyName><TargetFrameworkVersion>v4.8</TargetFrameworkVersion><LangVersion>7.3</LangVersion><OutputPath>bin\Release\</OutputPath></PropertyGroup>
+<ItemGroup><Reference Include="System"/><Reference Include="System.Core"/><Reference Include="System.Web.Extensions"/><Compile Include="Program.cs"/><Compile Include="..\..\MASAN-SERIALIZATION\Infrastructure\UpdateManifestClient.cs" Link="UpdateManifestClient.cs"/><ProjectReference Include="..\..\MasanUpdater\MasanUpdater.csproj"><Name>MasanUpdater</Name></ProjectReference></ItemGroup>
+<Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets"/>
+</Project>

@@ -10,6 +10,7 @@ using System.Windows.Forms;
 
 using MASAN_SERIALIZATION.Configs;
 using MASAN_SERIALIZATION.Enums;
+using MASAN_SERIALIZATION.Infrastructure;
 using MASAN_SERIALIZATION.Utils;
 using MASAN_SERIALIZATION.Views.AWS;
 using MASAN_SERIALIZATION.Views.Dashboards;
@@ -45,6 +46,20 @@ namespace MASAN_SERIALIZATION
 
         #region Private Fields - Background Workers
         private BackgroundWorker WK_Main_Proccess = new BackgroundWorker();
+        private readonly ManualResetEventSlim _mainProcessStopped = new ManualResetEventSlim(false);
+        private readonly UpdateQuiesceCoordinator _updateQuiesce = new UpdateQuiesceCoordinator();
+        private readonly object _logFlushSync = new object();
+        private Task _pendingLogFlush;
+        private int _pendingLogFlushGeneration;
+        private readonly object _updateRecoverySync = new object();
+        private bool _recoveryPending;
+        private bool _queueRecoveryReady;
+        private bool _workerRecoveryReady;
+        private int _updateRequestGeneration;
+        private int _recoveryGeneration;
+        private int _restartMainProcessAfterUpdateFailureGeneration;
+        private Production.e_Production_State _pendingRecoveryProductionState;
+        private bool _hasPendingRecoveryProductionState;
         #endregion
 
         #region Constructor
@@ -79,6 +94,237 @@ namespace MASAN_SERIALIZATION
         {
             if (!TryPrepareApplicationClose()) return;
             Environment.Exit(0);
+        }
+
+        /// <summary>
+        /// Prepares a safe hand-off to the external updater. The caller must
+        /// start the launcher only after this method returns true and the
+        /// current process has exited. A failed request restores the previous
+        /// production state and can be retried after the cause is removed.
+        /// </summary>
+        /// <remarks>
+        /// This is a synchronous lifecycle boundary and must be called from a
+        /// non-UI thread. The caller must wait for this process to exit before
+        /// starting the external launcher. A rejected request has no queue,
+        /// worker, or production-state side effects.
+        /// </remarks>
+        public bool TryPrepareForUpdate(TimeSpan timeout, out string failure)
+        {
+            failure = null;
+            if (InvokeRequired)
+            {
+                failure = "Update preparation must run off the WinForms UI thread.";
+                return false;
+            }
+            if (timeout < TimeSpan.Zero)
+            {
+                failure = "Update timeout cannot be negative.";
+                return false;
+            }
+            if (!TryCompleteUpdateRecovery(out failure)) return false;
+
+            var previousState = Globals.Production_State;
+            bool queueStopped = false;
+            bool stopRequested = false;
+            bool admitted = false;
+            string drainFailure = null;
+            int requestGeneration = Interlocked.Increment(ref _updateRequestGeneration);
+
+            bool ready = _updateQuiesce.TryQuiesce(
+                () =>
+                {
+                    // TryQuiesce claims UpdateRequested before entering this
+                    // callback. Therefore a ReadyToExit/Failed request never
+                    // reaches Resume_Queue_Process and cannot reopen a queue.
+                    lock (Globals.PoTransitionLock)
+                    {
+                        previousState = Globals.Production_State;
+                        if (!TryBeginApplicationClose()) return false;
+                        if (!_pDashboard.Resume_Queue_Process(TimeSpan.FromMilliseconds(250)))
+                        {
+                            Globals.Production_State = previousState;
+                            return false;
+                        }
+                        admitted = true;
+                        return true;
+                    }
+                },
+                () =>
+                {
+                    if (WK_Main_Proccess.IsBusy)
+                    {
+                        stopRequested = true;
+                        WK_Main_Proccess.CancelAsync();
+                    }
+                },
+                remaining =>
+                {
+                    if (Globals_Database.HasPendingWork || !_mainProcessStopped.IsSet)
+                        return false;
+
+                    if (!queueStopped)
+                    {
+                        var queueBudget = remaining < TimeSpan.FromMilliseconds(25)
+                            ? remaining
+                            : TimeSpan.FromMilliseconds(25);
+                        queueStopped = _pDashboard.Stop_Queue_Process(queueBudget);
+                    }
+                    if (!queueStopped) return false;
+
+                    Globals.Log.WriteLogAsync("System", e_LogType.Info, "Ứng dụng MASAN-SERIALIZATION đã sẵn sàng bàn giao cập nhật");
+                    string flushFailure;
+                    var flushed = TryFlushLogs(remaining, requestGeneration, out flushFailure);
+                    if (!flushed) drainFailure = flushFailure;
+                    return flushed;
+                },
+                timeout,
+                () =>
+                {
+                    if (!admitted)
+                    {
+                        // Admission was rejected before any worker/queue
+                        // mutation. Preserve the rejection as side-effect free.
+                        _updateQuiesce.ResetAfterFailure();
+                        return;
+                    }
+                    BeginUpdateRecovery(requestGeneration, previousState, stopRequested, queueStopped);
+                },
+                out failure);
+
+            if (!ready && !string.IsNullOrEmpty(drainFailure)) failure = drainFailure;
+            return ready;
+        }
+
+        private bool TryCompleteUpdateRecovery(out string failure)
+        {
+            failure = null;
+            lock (_updateRecoverySync)
+            {
+                if (!_recoveryPending)
+                {
+                    if (_updateQuiesce.State == UpdateLifecycleState.Failed)
+                        _updateQuiesce.ResetAfterFailure();
+                    return true;
+                }
+            }
+
+            var queueReady = _pDashboard.Resume_Queue_Process(TimeSpan.FromMilliseconds(250));
+            bool workerReady = Volatile.Read(ref _restartMainProcessAfterUpdateFailureGeneration) == 0;
+            lock (_updateRecoverySync)
+            {
+                _queueRecoveryReady = queueReady;
+                _workerRecoveryReady = workerReady;
+                if (!_queueRecoveryReady || !_workerRecoveryReady)
+                {
+                    failure = "Previous update preparation is still recovering queue or worker state.";
+                    return false;
+                }
+
+                if (_hasPendingRecoveryProductionState)
+                {
+                    lock (Globals.PoTransitionLock)
+                    {
+                        if (Globals.Production_State == Production.e_Production_State.NoSelectedPO)
+                            Globals.Production_State = _pendingRecoveryProductionState;
+                    }
+                }
+                _hasPendingRecoveryProductionState = false;
+                _recoveryPending = false;
+                _updateQuiesce.ResetAfterFailure();
+                return true;
+            }
+        }
+
+        private void BeginUpdateRecovery(
+            int requestGeneration,
+            Production.e_Production_State previousState,
+            bool stopRequested,
+            bool queueStopped)
+        {
+            lock (_updateRecoverySync)
+            {
+                _recoveryPending = true;
+                _recoveryGeneration = requestGeneration;
+                _queueRecoveryReady = !queueStopped;
+                _workerRecoveryReady = !stopRequested;
+                _pendingRecoveryProductionState = previousState;
+                _hasPendingRecoveryProductionState = true;
+            }
+
+            if (stopRequested && WK_Main_Proccess.IsBusy)
+            {
+                Volatile.Write(ref _restartMainProcessAfterUpdateFailureGeneration, requestGeneration);
+                _workerRecoveryReady = false;
+            }
+            else if (stopRequested && _mainProcessStopped.IsSet && !WK_Main_Proccess.IsBusy)
+            {
+                _mainProcessStopped.Reset();
+                Volatile.Write(ref _restartMainProcessAfterUpdateFailureGeneration, requestGeneration);
+                WK_Main_Proccess.RunWorkerAsync();
+                _workerRecoveryReady = false;
+            }
+
+            if (!queueStopped) TryCompleteUpdateRecovery(out _);
+        }
+
+        private bool TryFlushLogs(TimeSpan timeout, int requestGeneration, out string failure)
+        {
+            failure = null;
+            if (timeout <= TimeSpan.Zero)
+            {
+                failure = "No time remains to flush logs before the update deadline.";
+                return false;
+            }
+
+            var deadline = DateTime.UtcNow + timeout;
+            while (true)
+            {
+                Task flush;
+                bool previousGeneration;
+                lock (_logFlushSync)
+                {
+                    if (_pendingLogFlush == null)
+                    {
+                        _pendingLogFlush = Task.Run(() => LogFlushRegistry.FlushAll());
+                        _pendingLogFlushGeneration = requestGeneration;
+                    }
+                    flush = _pendingLogFlush;
+                    previousGeneration = _pendingLogFlushGeneration != requestGeneration;
+                }
+
+                try
+                {
+                    var remaining = deadline - DateTime.UtcNow;
+                    if (remaining <= TimeSpan.Zero || !flush.Wait(remaining))
+                    {
+                        failure = "Log flush did not complete before the update deadline.";
+                        return false;
+                    }
+
+                    flush.GetAwaiter().GetResult();
+                    lock (_logFlushSync)
+                    {
+                        if (ReferenceEquals(_pendingLogFlush, flush)) _pendingLogFlush = null;
+                    }
+                    if (!previousGeneration) return true;
+                }
+                catch (Exception ex)
+                {
+                    lock (_logFlushSync)
+                    {
+                        if (ReferenceEquals(_pendingLogFlush, flush)) _pendingLogFlush = null;
+                    }
+                    if (previousGeneration)
+                        continue;
+                    failure = "Log flush failed: " + ex.Message;
+                    return false;
+                }
+            }
+        }
+
+        public UpdateLifecycleState UpdateLifecycleState
+        {
+            get { return _updateQuiesce.State; }
         }
 
         private bool TryPrepareApplicationClose()
@@ -507,12 +753,32 @@ namespace MASAN_SERIALIZATION
                 }
             }
             catch (TaskCanceledException) { }
+            finally
+            {
+                _mainProcessStopped.Set();
+            }
         }
 
         private void Start_Main_Process_Task()
         {
             WK_Main_Proccess.WorkerSupportsCancellation = true;
             WK_Main_Proccess.DoWork += (s, e) => Main_Process_Async();
+            WK_Main_Proccess.RunWorkerCompleted += (s, e) =>
+            {
+                var recoveryGeneration = Volatile.Read(ref _restartMainProcessAfterUpdateFailureGeneration);
+                if (recoveryGeneration != 0)
+                {
+                    Volatile.Write(ref _restartMainProcessAfterUpdateFailureGeneration, 0);
+                    _mainProcessStopped.Reset();
+                    WK_Main_Proccess.RunWorkerAsync();
+                    lock (_updateRecoverySync)
+                    {
+                        if (_recoveryPending && _recoveryGeneration == recoveryGeneration)
+                            _workerRecoveryReady = true;
+                    }
+                    TryCompleteUpdateRecovery(out _);
+                }
+            };
             WK_Main_Proccess.RunWorkerAsync();
         }
 

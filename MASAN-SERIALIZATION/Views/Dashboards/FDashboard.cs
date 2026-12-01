@@ -33,8 +33,10 @@ namespace MASAN_SERIALIZATION.Views.Dashboards
     {
         #region Private Fields
         private static LogHelper<e_Dash_LogType> DashboardPageLog;
-        private static bool offThread = false;
-        private Thread threadQueue;
+        private static volatile bool offThread = false;
+        private static readonly object queueLifecycleSync = new object();
+        private static Thread threadQueue;
+        private static bool queueStopCommitted;
 
         // Simulator fields
         private System.Windows.Forms.Timer simulatorTimer;
@@ -2838,11 +2840,89 @@ namespace MASAN_SERIALIZATION.Views.Dashboards
 
         public void Start_Queue_Process()
         {
-            if (threadQueue == null || !threadQueue.IsAlive)
+            lock (queueLifecycleSync)
             {
+                if (threadQueue != null && threadQueue.IsAlive) return;
+                offThread = false;
+                queueStopCommitted = false;
                 threadQueue = new Thread(Queue_Proccess);
-                threadQueue.Start();
                 threadQueue.IsBackground = true;
+                threadQueue.Start();
+            }
+        }
+
+        /// <summary>
+        /// Stops the persistence queue and waits for the queue thread to
+        /// leave its loop. This is used by the updater boundary; cancellation
+        /// alone is not sufficient because a BackgroundWorker may still be
+        /// finishing a database write.
+        /// </summary>
+        public bool Stop_Queue_Process(TimeSpan timeout)
+        {
+            Thread worker;
+            lock (queueLifecycleSync)
+            {
+                offThread = true;
+                queueStopCommitted = false;
+                worker = threadQueue;
+            }
+            if (worker == null || !worker.IsAlive) return true;
+            if (timeout <= TimeSpan.Zero) return !worker.IsAlive;
+            if (worker.Join(timeout)) return true;
+
+            // If the loop has not committed to exit yet, revoke the stop
+            // request so the existing writer continues instead of leaving
+            // persistence disabled after a timed join.
+            lock (queueLifecycleSync)
+            {
+                if (threadQueue == worker && worker.IsAlive && !queueStopCommitted)
+                {
+                    offThread = false;
+                    Monitor.PulseAll(queueLifecycleSync);
+                }
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Reopens queue admission after an update preparation failure. A
+        /// still-running old thread is allowed to finish before a new one is
+        /// started; this avoids two persistence writers sharing the queues.
+        /// </summary>
+        public bool Resume_Queue_Process(TimeSpan timeout)
+        {
+            Thread worker;
+            lock (queueLifecycleSync) worker = threadQueue;
+
+            if (worker != null && worker.IsAlive)
+            {
+                // A normal running worker is already resumed. A stopping
+                // worker must finish before a new writer can be created.
+                if (!offThread) return true;
+                if (!queueStopCommitted)
+                {
+                    lock (queueLifecycleSync)
+                    {
+                        if (threadQueue == worker && worker.IsAlive && !queueStopCommitted)
+                        {
+                            offThread = false;
+                            Monitor.PulseAll(queueLifecycleSync);
+                            return true;
+                        }
+                    }
+                }
+                if (timeout <= TimeSpan.Zero || !worker.Join(timeout)) return false;
+            }
+
+            lock (queueLifecycleSync)
+            {
+                if (threadQueue != null && threadQueue.IsAlive) return false;
+                offThread = false;
+                queueStopCommitted = false;
+                threadQueue = new Thread(Queue_Proccess);
+                threadQueue.IsBackground = true;
+                threadQueue.Start();
+                return true;
             }
         }
         #endregion
@@ -2850,7 +2930,7 @@ namespace MASAN_SERIALIZATION.Views.Dashboards
         #region Queue Processing
         public static void Queue_Proccess()
         {
-            while(!offThread)
+            while (ShouldContinueQueue())
             {
                 bool queueProgress = false;
                 try
@@ -2990,6 +3070,17 @@ namespace MASAN_SERIALIZATION.Views.Dashboards
                 Thread.Sleep(queueProgress ? 0 : 100); // Back off only while idle or retrying a failed head.
             }
             
+        }
+
+        private static bool ShouldContinueQueue()
+        {
+            lock (queueLifecycleSync)
+            {
+                if (!offThread) return true;
+                queueStopCommitted = true;
+                Monitor.PulseAll(queueLifecycleSync);
+                return false;
+            }
         }
         
         #endregion

@@ -27,7 +27,7 @@
     <UpdateRequired>false</UpdateRequired>
     <MapFileExtensions>true</MapFileExtensions>
     <ApplicationRevision>3</ApplicationRevision>
-    <ApplicationVersion>2.1.2.%2a</ApplicationVersion>
+    <ApplicationVersion>2.0.0.0</ApplicationVersion>
     <IsWebBootstrapper>false</IsWebBootstrapper>
     <UseApplicationTrust>false</UseApplicationTrust>
     <BootstrapperEnabled>true</BootstrapperEnabled>
@@ -77,6 +77,10 @@
     </StartupObject>
   </PropertyGroup>
   <ItemGroup>
+    <ProjectReference Include="..\MasanUpdater\MasanUpdater.csproj">
+      <Project>{A0F6CBF5-BA9F-4FA8-B1D4-E6DB09EB4F27}</Project>
+      <Name>MasanUpdater</Name>
+    </ProjectReference>
     <Reference Include="DATALOGIC_SCAN">
       <HintPath>..\QR-MASAN-01\DATALOGIC_SCAN.dll</HintPath>
     </Reference>
@@ -195,6 +199,8 @@
     </Compile>
     <Compile Include="Helpers\DatabaseHelper.cs" />
     <Compile Include="Helpers\ThieuSanPhamHelper.cs" />
+    <Compile Include="Infrastructure\UpdateQuiesceCoordinator.cs" />
+    <Compile Include="Infrastructure\UpdateManifestClient.cs" />
     <Compile Include="Views\Database\CheckVIP.cs">
       <SubType>Form</SubType>
     </Compile>
